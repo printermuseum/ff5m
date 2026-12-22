@@ -5,6 +5,7 @@ You can add your own macros, change almost any Forge-X or Klipper setting, show 
 **Jump to:**
 [Where your changes are stored](#where-your-changes-are-stored) ·
 [Add or override settings and macros (`user.cfg`)](#add-or-override-settings-and-macros-usercfg) ·
+[Quick Actions on Home and Print](#quick-actions-on-home-and-print) ·
 [Your own dialogs on the Feather screen](#your-own-dialogs-on-the-feather-screen) ·
 [Your own Klipper packages](#your-own-klipper-packages) ·
 [Run your own programs from G-code](#run-your-own-programs-from-g-code) ·
@@ -60,6 +61,223 @@ trigger_value: 700
 **Replace a Forge-X macro:** write a section with the same name and your own `gcode:`. This replaces the whole macro, including its safety checks and anything other Forge-X macros expect from it. Macros whose names start with `_` are internal and may change between Forge-X versions, so check your overrides after each update.
 
 For material presets, see [Material slots](CONFIGURATION.md#material-slots). For the list of Forge-X settings, see [Configuration](CONFIGURATION.md).
+
+## Quick Actions on Home and Print
+
+Tap **QUICK** next to the temperature cards on Home or the job metrics on Print.
+The defaults are **LIGHT**, **AIR** (AD5M Pro only), and **POWER**. LIGHT, AIR,
+and your own actions are available during a print or pause by default. POWER is
+only available from Home while idle and asks for confirmation.
+
+Both buttons are enabled by default. **Settings → Interface options** has
+independent **Quick Actions on Home** (`feather_quick_on_home`) and **Quick Actions
+on Print** (`feather_quick_on_print`) switches. Disabling either button restores
+that screen's full original layout without changing the other one.
+
+To add actions after the defaults, edit `mod_data/user.cfg` and restart
+Klipper. Replace the example commands with macros or G-code commands
+available on your printer.
+
+```ini
+[feather_screen]
+quick_actions_append:
+  command "STATUS": STATUS
+  command "PARK HEAD"
+    during_print: no
+    gcode: PARK_HEAD
+  end
+  toggle "CASE FILTER"
+    during_print: always
+    state: { printer["output_pin case_filter"].value > 0 }
+    on: FILTER_ON
+    off: FILTER_OFF
+  end
+  label "BED": { '%.1f' | format(printer.heater_bed.temperature) } C
+  menu "PRINTER INFO"
+    during_print: yes
+    command "POSITION": GET_POSITION
+    command "MATERIAL": MY_MATERIAL_DIALOG
+  end
+```
+
+- **`command`** runs a command. Its arguments can use Klipper-style
+  `{ expression }` templates. Use the block with `gcode:` to set options; the
+  single-line form still works. Set `keep_open: yes` to leave Quick Actions
+  open after pressing the button (the default is `no`). A macro can also
+  [open a Feather dialog](#your-own-dialogs-on-the-feather-screen).
+- **`toggle`** runs `on` when `state` is false and `off` when it is true.
+  Use a boolean or 0/1 from Klipper. If the state is unavailable, the
+  button is disabled. Toggles keep Quick Actions open by default; set
+  `keep_open: no` to close it when the toggle is pressed.
+- **`label`** displays a read-only text line with a live value. It refreshes
+  once per second while the menu is open and tapping it has no effect. The
+  displayed text is repainted when its value changes. Use the single-line
+  form above or a block with `value:` and optional `during_print:`.
+- **`menu`** groups actions. Tap **BACK** to go up one level.
+- Close each command, toggle, label or menu block with `end`.
+
+The quoted names in `command`, `toggle`, `label`, and `menu` declarations can also use
+`{ expression }` templates to display current printer status. Use single
+quotes inside the name for object names or strings. The rendered name must
+fit within 24 printable characters. Unavailable or invalid values display
+`?` in place of expressions until the name can be rendered again.
+For `label`, the 24-character limit includes the name and value together.
+Use the `format` filter to control the number of decimal places in a reading.
+
+For example, show a live counter only while a print is active:
+
+```ini
+label "COUNT"
+  during_print: yes
+  value: { printer["gcode_macro MY_COUNTER"].count }
+end
+```
+
+For example, to increment a macro's counter and keep its current value visible:
+
+```ini
+command "COUNT: { printer['gcode_macro MY_COUNTER'].count }"
+  keep_open: yes
+  gcode: MY_COUNTER COUNT={ printer["gcode_macro MY_COUNTER"].count + 1 }
+end
+```
+
+Use `enabled_if:` on a command, toggle or number to keep it visible but
+unavailable while a condition is false or unknown. An optional short
+`disabled_hint:` explains why. A queued action checks the condition again
+before sending G-code. Keep safety checks in the macro itself.
+
+```ini
+[feather_quick filament.tools]
+items:
+  command "UNLOAD"
+    enabled_if: { printer.extruder.can_extrude }
+    disabled_hint: HEAT NOZZLE FIRST
+    gcode: MY_UNLOAD
+  end
+  number "FEED LENGTH"
+    min: 1
+    max: 100
+    initial: 10
+    gcode: MY_FEED MM={value}
+  end
+  number "LIVE Z"
+    type: float
+    decimals: 2
+    min: -1
+    max: 1
+    initial: { printer["gcode_macro LIVE_Z"].offset | round(2) }
+    gcode: MY_OFFSET Z={value}
+    keep_open: yes
+  end
+```
+
+`number` opens the standard numeric keypad. Its type defaults to `int`.
+Use `type: float` for decimals; optional `decimals` limits fractional digits
+(0–8). The keypad accepts up to 14 characters including sign and decimal point.
+Bounds are optional. The initial value, literal or template, must fit
+the configured range and precision. If omitted it is zero, or the nearest
+bound if zero is outside the range. Telemetry does not change an open draft.
+CANCEL returns to the same menu page without sending anything; OK passes the
+validated number as `value` to the action's G-code template.
+
+Set `during_print: yes` for printing and paused only, `during_print: no` for
+idle only, or `during_print: always` for both (the default). While a job is still
+preparing, only `always` is available. Children must also satisfy the rules on
+their parents. If a job changes while a menu is open, it returns to the nearest
+available parent.
+
+If Klipper is busy, your command or toggle is accepted into its normal queue
+and Feather shows **PRINTER BUSY. ACTION QUEUED UNTIL COMMANDS FINISH**. You can
+still open or close menus. The action is unavailable immediately, and **PENDING**
+appears only if it is still waiting or running after 500 ms. Feather checks
+availability again before letting a queued action run. Successful commands show
+**ACTION COMPLETE**, unless they open a dialog. POWER never enters the queue.
+
+Only add commands you intend to run during an active job. QUICK does not
+change Klipper's command safety checks. Legacy lists keep their eight-entry root and five-shortcut submenu limits.
+Block syntax supports 128 nonblank lines per contribution and three submenu levels.
+Long menus get **PREV** and **NEXT** buttons.
+
+### Group buttons and readings
+
+Use `row ... end` to keep one to three items side by side or `wrap ... end`
+for equal-size controls that spill onto the next line. Each block starts a
+new row. Four short buttons fit across the standard 800×480 screen; a fifth
+starts the next line. Longer captions get wider cells. Templated captions and toggle
+states reserve room so the buttons do not move as their values change. In a fixed
+row a long caption or readout uses two lines rather than losing its ending.
+Mix as many sibling rows and wraps as needed at the root or inside
+a menu. Don't nest layout blocks directly inside other layout blocks.
+On its own line between menu items or layout blocks, `separator` draws a thin,
+non-interactive rule with extra space on both sides. Consecutive rules collapse; a rule is not drawn at the
+top or bottom of a page. A label in either block occupies its own cell and never receives taps.
+Without layout blocks the existing compact root grid and submenu list stay
+unchanged. In a custom layout, ungrouped items use a full row.
+
+### Add a plugin menu without replacing user actions
+
+Put macros in the package's usual `config.cfg`. Beside it, add a `quick.cfg`
+with one or more named sections. Only Feather reads this sidecar, and only
+for packages whose `config.cfg` the overlay selected. An empty `config.cfg`
+is enough for a menu-only package. Don't include `quick.cfg` manually.
+Use a regular UTF-8 INI file without a byte-order mark. Feather never follows
+symlinks or includes in a sidecar. A file it cannot read or parse is skipped;
+inside a readable file, only the invalid section is skipped. See the Klipper
+log for its path, group, and error. The first valid group with a given ID wins.
+Invalid `quick_actions` falls back to the defaults; invalid `quick_actions_append`
+is skipped without replacing a valid root menu.
+Older versions ignore the sidecar. Inactive Feather, Stock, Guppy and
+Headless do not need a `[feather_screen]` section in the package.
+
+```ini
+[feather_quick chamber.heater]
+when: { 'heater_generic chamber' in printer }
+items:
+  menu "CHAMBER { printer['heater_generic chamber'].temperature | int }/{ printer['heater_generic chamber'].target | int } C"
+    wrap
+      command "SET 50C"
+        keep_open: yes
+        gcode: CHAMBER_SET T=50
+      end
+      command "SET 60C"
+        keep_open: yes
+        gcode: CHAMBER_SET T=60
+      end
+      command "SET 80C"
+        keep_open: yes
+        gcode: CHAMBER_SET T=80
+      end
+    end
+    separator
+    row
+      command "SET +5C"
+        keep_open: yes
+        gcode: CHAMBER_STEP D=5
+      end
+      command "SET -5C"
+        keep_open: yes
+        gcode: CHAMBER_STEP D=-5
+      end
+    end
+    separator
+    command "TURN OFF": CHAMBER_SET T=0
+  end
+
+[feather_quick chamber.sensor]
+when: { 'heater_generic chamber' not in printer and 'temperature_sensor chamber' in printer }
+items:
+  label "CHAMBER": { printer['temperature_sensor chamber'].temperature | round(1) } C
+```
+
+The example expects the plugin to supply its own `CHAMBER_SET` and
+`CHAMBER_STEP` macros for the printer's hardware and temperature limits.
+Use distinct IDs (such as `chamber.heater`); groups follow built-in and user
+entries in ID order. Omit `when` for an unconditional group. When the
+expression is false or unavailable, the whole group stays hidden. Visible
+values refresh on Feather's existing screen tick, only while QUICK is open.
+You can also put named sections directly in `user.cfg` on firmware
+supporting this format. Sidecars contain only named sections, not macros or includes.
 
 ## Your own dialogs on the Feather screen
 
