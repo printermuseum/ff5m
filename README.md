@@ -114,7 +114,7 @@ The printer runs vendor firmware on a Linux kernel, not a general-purpose Linux 
 - [Low-memory camera streaming](/docs/CAMERA.md) with forge-x-streamer.
 - Built-in [timelapse](/docs/CAMERA.md#timelapse) and [Telegram bot integration](/docs/TELEGRAM.md).
 - [OTA updates](/docs/INSTALL.md#ota-updates) for Forge-X, Fluidd, and Mainsail.
-- [Custom macros, modules, dialogs, and services](/docs/EXTENDING.md), [Quick Actions](/docs/QUICK.md), and [example plugins](/docs/PLUGINS.md).
+- [Custom macros, modules, dialogs, and services](/docs/EXTENDING.md), [Quick Actions](/docs/QUICK.md), and [Plugins](/docs/PLUGINS.md).
 - Root access, zsh, oh-my-zsh, and Entware.
 - [Buzzer and MIDI melodies](/docs/PRINTING.md#sound).
 

@@ -37,6 +37,30 @@ Now the root menu shows the live bed temperature. Open it for current and target
 
 For live data use Klipper's `printer` status fields in braces. Put single quotes around object names inside a quoted caption (for example `printer['gcode_macro MY_MACRO'].count`). Expressions may use filters such as `int`, `round` and `format`. They cannot call methods or run G-code. For more complex behavior, put the logic in a normal Klipper macro.
 
+## Choose an item from a live list
+
+A `picker` displays one button per item provided by a Klipper macro or plugin. Tap an item to run its command, or go back without sending anything. This example lets you pick a profile and echoes its ID in the console; it makes no printer changes.
+
+```ini
+[gcode_macro PICK_PROFILE]
+variable_profiles: [{'id': 'draft', 'name': 'Draft', 'detail': 'Fast preview', 'icon': '#55A070'}, {'id': 'fine', 'name': 'Fine', 'detail': 'Fine detail'}]
+gcode:
+  {action_respond_info("Picked profile: " ~ params.ID)}
+
+[feather_screen]
+quick_actions_append:
+  picker "PROFILES"
+    items: { printer['gcode_macro PICK_PROFILE'].profiles }
+    key: id
+    title: { item.name }
+    subtitle: { item.detail }
+    icon: { item.icon }
+    gcode: PICK_PROFILE ID={item.id}
+  end
+```
+
+The list refreshes while open. Use a unique, stable key, not the item's position. Only that key is passed from the row to the command. `subtitle` and `icon` are optional. Supply a color such as `#55A070` or a small FXI1 image in a JSON object with an `fxi1_b64` field. Missing or unreadable icons leave the button fully usable, with no placeholder. To ask for confirmation, make the command open an existing [Feather dialog](EXTENDING.md#your-own-dialogs-on-the-feather-screen).
+
 ## Toggle between two commands
 
 A toggle reads the real state and chooses the appropriate direction. For example, with a custom case filter configured as `output_pin case_filter`, and macros named `FILTER_ON` / `FILTER_OFF`:

@@ -21,6 +21,8 @@ class QuickCommand(CommandKey):
     RUN_POWER = "quick.run_power"
     MACRO = "quick.macro"
     NUMBER = "quick.number"
+    PICKER = "quick.picker"
+    PICK = "quick.pick"
 
 
 def action(key, payload=None):

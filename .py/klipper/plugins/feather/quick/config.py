@@ -19,11 +19,12 @@ MAX_SHORTCUTS = 5
 MAX_DEPTH = 3
 MAX_LINES = 128
 MAX_ROW = 3
+PICKER_PAGE_SIZE = 4
 CONTAINERS = ("ROW", "WRAP")
 PRINT_SCOPES = ("yes", "no", "always")
 BLOCK_FIELDS = {"COMMAND": ("gcode",), "TOGGLE": ("state", "on", "off"), "LABEL": (), "MENU": (),
-                "NUMBER": ("gcode",)}
-HEADER = re.compile(r'(command|toggle|label|menu|number)\s+"([^"\r\n]+)"\s*(?::\s*(.*))?', re.IGNORECASE)
+                "NUMBER": ("gcode",), "PICKER": ("items", "key", "title", "gcode")}
+HEADER = re.compile(r'(command|toggle|label|menu|number|picker)\s+"([^"\r\n]+)"\s*(?::\s*(.*))?', re.IGNORECASE)
 
 
 class QuickEntry(NamedTuple):
@@ -45,6 +46,7 @@ class QuickEntry(NamedTuple):
     enabled_if: object = None
     disabled_hint: str = ""
     number: object = None
+    picker: object = None
 
 
 def _command(template):
@@ -147,6 +149,12 @@ def _blocks(lines, templates, option="quick_actions_append"):
                     child = _compile(QuickEntry(kind, label, fields["on"], fields["off"], fields["state"],
                                                 during_print=scope, keep_open=fields.get("keep_open", True)),
                                      templates, block_syntax=True)
+                elif kind == "PICKER":
+                    from .picker import Picker
+                    child = _compile(QuickEntry(kind, label, fields["gcode"], during_print=scope,
+                                                picker=Picker.from_config(fields, templates),
+                                                keep_open=fields.get("keep_open", False)),
+                                     templates, block_syntax=True)
                 elif kind in ("COMMAND", "NUMBER"):
                     numeric = None
                     if kind == "NUMBER":
@@ -181,10 +189,12 @@ def _blocks(lines, templates, option="quick_actions_append"):
                 stack.append((number, line.upper(), "", {}, []))
             elif kind not in ("MENU", *CONTAINERS) or (len(stack) > 1 and name in ("during_print", "keep_open")):
                 allowed = BLOCK_FIELDS.get(kind, ()) + (("during_print",) if kind not in CONTAINERS else ())
-                if kind in ("COMMAND", "TOGGLE", "NUMBER"):
+                if kind in ("COMMAND", "TOGGLE", "NUMBER", "PICKER"):
                     allowed += ("keep_open", "enabled_if", "disabled_hint")
                     if kind == "NUMBER":
                         allowed += ("type", "min", "max", "decimals", "initial")
+                    elif kind == "PICKER":
+                        allowed += ("subtitle", "icon")
                 elif kind == "LABEL":
                     allowed += ("value",)
                 if not separator or name not in allowed or not value:
@@ -208,7 +218,7 @@ def _blocks(lines, templates, option="quick_actions_append"):
             else:
                 header = HEADER.fullmatch(line)
                 if header is None:
-                    raise ValueError('expected command "LABEL", toggle "LABEL", label "TEXT", menu "LABEL", number "LABEL", or end')
+                    raise ValueError('expected command "LABEL", toggle "LABEL", label "TEXT", menu "LABEL", number "LABEL", picker "LABEL", or end')
                 name, new_label, value = header.groups()
                 name, new_label = name.upper(), new_label.strip()
                 if name == "COMMAND" and value is not None:
@@ -272,7 +282,7 @@ def _primary(value, templates):
 
 def _with_append(primary, extra, templates):
     lines = _lines(extra, "quick_actions_append")
-    blocks = lines and (lines[0][1].upper() in (*CONTAINERS, "SEPARATOR") or re.match(r'(?:command|toggle|label|menu|number)\s+"', lines[0][1], re.IGNORECASE))
+    blocks = lines and (lines[0][1].upper() in (*CONTAINERS, "SEPARATOR") or re.match(r'(?:command|toggle|label|menu|number|picker)\s+"', lines[0][1], re.IGNORECASE))
     if blocks:
         appended = _blocks(lines, templates)
     else:

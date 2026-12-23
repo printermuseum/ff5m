@@ -81,7 +81,7 @@ Forge-X builds on Klipper Mod (xblax/flashforge_ad5m_klipper_mod); its Stock scr
 - [Slicing](docs/SLICING.md): start/end G-code, thumbnails, Moonraker, 3MF, layer tracking and MD5
 - [Configuration](docs/CONFIGURATION.md): parameters, system tuning and backups
 - [Customizing and extending Forge-X](docs/EXTENDING.md): user configuration, macros, packages, dialogs and services
-- [Quick Actions](docs/QUICK.md): shortcuts, live status, toggle and keypad controls, plugin groups
+- [Quick Actions](docs/QUICK.md): shortcuts, live status, toggle, keypad, dynamic pickers and plugin groups
 - [Example plugins](docs/PLUGINS.md): standalone example package ZIP attachments
 - [Macros](docs/MACROS.md): command reference
 - [Telegram bot](docs/TELEGRAM.md): external bot setup
@@ -102,7 +102,7 @@ Forge-X builds on Klipper Mod (xblax/flashforge_ad5m_klipper_mod); its Stock scr
 - [Source map](openwiki/source-map.md)
 - [Testing and change guide](openwiki/testing-and-change-guide.md)
 - [Feather runtime](openwiki/workflows/feather-runtime.md)
-- [Feather Quick Actions](openwiki/workflows/feather-quick.md): grammar, sidecars, conditions, queue, keypad and layout contracts
+- [Feather Quick Actions](openwiki/workflows/feather-quick.md): grammar, sidecars, conditions, queue, keypad, picker identity/FXI1 and layout contracts
 - [Klipper patching](openwiki/workflows/klipper-patching.md)
 - [Klipper extensions](openwiki/workflows/klipper-extensions.md)
 - [Configuration and printing](openwiki/workflows/configuration-and-printing.md)

@@ -4,13 +4,15 @@
 
 from functools import lru_cache
 from itertools import groupby
+import struct
 from typing import NamedTuple
 
 from ui import StateKey, ThemeColor, state
-from ui.components import Button, Fill, Popup, Text
+from ui.components import Button, ButtonSurface, Fill, Frame, Image, Popup, Stroke, Text
 from ui.font_metrics import get_font_metrics
 from ui.header import WAKE
-from ui.layout import Column, PageTree, Rect, Row, Spacer, WrapPanel
+from ui.layout import Column, Overlay, PageTree, Rect, Row, Spacer, WrapPanel
+from ui.renderer import FeatherRenderer
 from ui.layout_helpers import (CONTENT_BOTTOM, DIALOG_BUTTON_GAP, DIALOG_BUTTON_HEIGHT,
                                DIALOG_MIN_HEIGHT, DIALOG_MIN_WIDTH, HEADER_BOTTOM,
                                SCREEN_HEIGHT, SCREEN_WIDTH)
@@ -18,7 +20,7 @@ from ui.layout_helpers import (CONTENT_BOTTOM, DIALOG_BUTTON_GAP, DIALOG_BUTTON_
 from ff5m_ui.dialogs import dialog_page
 from ff5m_ui.keys import AppPage
 from .actions import QuickCommand, action
-from .config import MAX_LABEL_LENGTH
+from .config import MAX_LABEL_LENGTH, PICKER_PAGE_SIZE
 
 
 FONT = "JetBrainsMono Bold 8pt"
@@ -121,7 +123,7 @@ def _wrap_width(members):
         text = "W" * MAX_LABEL_LENGTH if entry.label_template is not None else entry.label
         if entry.kind == "TOGGLE":
             text += ": UNKNOWN"
-        elif entry.kind == "MENU":
+        elif entry.kind in ("MENU", "PICKER"):
             text += " ›"
         width = max(width, _caption_width(metrics, metrics.revision, text))
         if entry.disabled_hint:
@@ -270,7 +272,94 @@ def _panels(items, layout):
                       gap=12).padding(left=10, right=10).height(HINT_HEIGHT)
 
 
+PICKER_ROW_HEIGHT = 66
+PICKER_ROW_GAP = 4
+
+
+@lru_cache(maxsize=64)
+def _picker_color_icon(color):
+    # The retained native painter accepts theme tokens for primitives; use
+    # the same image primitive as provider icons for arbitrary physical RGB.
+    side = 40
+    pixels = b"\xff" * (side * side // 8)
+    return (struct.pack("<4sBBBBHHIIII", b"FXI1", 1, 0, 2, 1, side, side,
+                        len(pixels), len(pixels), 0, 0xff000000 | int(color, 16)) + pixels)
+
+
+def _picker_face(label, state, icon):
+    background, border, text_color = FeatherRenderer.BUTTON_COLORS[state]
+    title, subtitle = label
+    title_node = Text(title, color=text_color, font=FONT, horizontal="left", truncate=True)
+    if subtitle:
+        detail_color = text_color if state in ("disabled", "busy", "pressed") else ThemeColor.DIM
+        text = Column(title_node.height(24),
+                      Text(subtitle, color=detail_color, font="JetBrainsMono 8pt",
+                           horizontal="left", truncate=True).height(22), gap=0)
+        text = text.height(46).align(vertical="center")
+    else:
+        text = title_node
+    # There is no icon slot left behind when the provider has no valid icon.
+    if isinstance(icon, str):
+        symbol = Overlay(Image(((0, 0, _picker_color_icon(icon)),)),
+                         Stroke(ThemeColor.BORDER, line_width=1)).size(40, 40)
+    elif isinstance(icon, bytes):
+        width, height = struct.unpack_from("<HH", icon, 8)
+        symbol = Image(((0, 0, icon),)).size(width, height)
+    else:
+        symbol = None
+    children = (symbol.align(vertical="center"), text) if symbol is not None else (text,)
+    return Frame(Row(*children, gap=12).padding(left=12, right=12),
+                 border=border, background=background, line_width=2)
+
+
+def _picker_row(spec):
+    command, label, state, icon = spec
+    # The entire card is one control, including its optional picture. Use a
+    # native pressed face, not a second hitbox or independent image button.
+    return ButtonSurface(command, _picker_face(label, state, icon),
+                         _picker_face(label, "pressed", icon),
+                         enabled=state not in ("busy", "disabled")).height(PICKER_ROW_HEIGHT)
+
+
+def _picker_page(content):
+    color = ThemeColor.WARNING if content["tone"] == "warning" else ThemeColor.PRIMARY
+    body = [_picker_row(spec) for spec in content["items"]]
+    body.extend(Text(line, color=ThemeColor.DIM, font="JetBrainsMono 8pt",
+                     horizontal="left", truncate=True).height(24) for line in content["lines"])
+    footer = [_button(content["footer"][0]).width(130), Spacer()]
+    if content.get("pages", 1) > 1:
+        current, total = content["page"], content["pages"]
+        footer.extend((_button((action(QuickCommand.PAGE, current - 1), "PREV",
+                                "enabled" if current else "disabled")).width(100),
+                       Text("%d/%d" % (current + 1, total), font=FONT,
+                            horizontal="center").width(66),
+                       _button((action(QuickCommand.PAGE, current + 1), "NEXT",
+                                "enabled" if current + 1 < total else "disabled")).width(100)))
+    # Fixed geometry across page counts and changing labels/icons. Four 66px
+    # rows leave room for the native header, footer and global controls.
+    body_height = PICKER_PAGE_SIZE * PICKER_ROW_HEIGHT + (PICKER_PAGE_SIZE - 1) * PICKER_ROW_GAP
+    if len(body) < PICKER_PAGE_SIZE:
+        body.append(Spacer())
+    dialog = Popup(Column(
+        Text(content["title"], color=color, font="JetBrainsMono Bold 10pt",
+             horizontal="center", truncate=True).height(22),
+        Spacer().height(4),
+        Column(*body, gap=PICKER_ROW_GAP).height(body_height),
+        Spacer().height(4),
+        Fill(ThemeColor.BORDER).height(1),
+        Spacer().height(6),
+        Row(*footer, gap=DIALOG_BUTTON_GAP).height(44),
+        gap=0,
+    ).padding(10), action=WAKE, border=color, line_width=2)
+    height = 20 + 22 + 4 + body_height + 4 + 1 + 6 + 44
+    top = (HEADER_BOTTOM + 1 + CONTENT_BOTTOM - height) // 2
+    return PageTree(dialog.size(PANEL_WIDTH, height).offset((SCREEN_WIDTH-PANEL_WIDTH)//2, top),
+                    Rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT), page_id=AppPage.DIALOG)
+
+
 def create_page(content):
+    if content["mode"] == "picker":
+        return _picker_page(content)
     if content["mode"] == "confirm":
         return dialog_page(content["title"], content["lines"], content["footer"], tone=content["tone"])
 

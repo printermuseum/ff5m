@@ -8,10 +8,50 @@ from jinja2 import StrictUndefined, TemplateError, nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment, SecurityError
 
 
+class QuickStatus:
+    """Borrow cached, JSON-like Klipper status only for this synchronous UI projection."""
+    __slots__ = ("_printer", "_eventtime", "_values")
+
+    def __init__(self, printer, eventtime):
+        self._printer, self._eventtime, self._values = printer, eventtime, {}
+
+    @staticmethod
+    def _provides_status(obj):
+        return callable(getattr(obj, "get_status", None))
+
+    def __contains__(self, name):
+        return self._provides_status(self._printer.lookup_object(str(name).strip(), None))
+
+    def __getitem__(self, name):
+        key = str(name).strip()
+        if key not in self._values:
+            obj = self._printer.lookup_object(key, None)
+            if not self._provides_status(obj):
+                raise KeyError(key)
+            self._values[key] = obj.get_status(self._eventtime)
+        return self._values[key]
+
+    def __iter__(self):
+        return (name for name, obj in self._printer.lookup_objects() if self._provides_status(obj))
+
+
+def release_quick_status(status):
+    # Keep lifecycle helpers out of the printer.<provider> namespace.
+    if isinstance(status, QuickStatus):
+        status._values.clear()
+
+
 class _ReadOnlyEnvironment(ImmutableSandboxedEnvironment):
     # In particular don't expose GetStatusWrapper.printer or methods of a
     # status object. Jinja's item/attribute fallback still reads dict keys.
     intercepted_binops = frozenset(("*", "**"))
+
+    def getattr(self, obj, attribute):
+        # The root is a provider registry, not a Python attribute namespace.
+        # Dotted and bracketed provider names must survive changes to our slots.
+        if isinstance(obj, QuickStatus):
+            return self.getitem(obj, attribute)
+        return super().getattr(obj, attribute)
 
     def is_safe_attribute(self, obj, attr, value):
         return False

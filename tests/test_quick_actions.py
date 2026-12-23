@@ -10,6 +10,66 @@ from feather.quick.hardware import light_state, circulation_state, stock_model
 
 
 class QuickConfigurationTest(unittest.TestCase):
+    def test_presence_and_list_read_no_values_and_field_reads_borrow_once_per_pass(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from feather.quick.templates import QuickStatus, QuickTemplates, read_state
+        stock = {"items": [{"grams": 10}]}
+        warehouse = Mock(return_value=stock)
+        sensor = Mock(return_value={})
+        registry = {"warehouse": SimpleNamespace(get_status=warehouse),
+                    "temperature_sensor left": SimpleNamespace(get_status=sensor),
+                    "service": object(), "not_callable": SimpleNamespace(get_status=None)}
+        printer = SimpleNamespace(lookup_object=registry.get, lookup_objects=registry.items)
+        fields = QuickTemplates(None)
+        names = fields.state("{ 'warehouse' in printer and 'missing' not in printer "
+                             "and printer|list == ['warehouse', 'temperature_sensor left'] }")
+        value = fields.state("{ printer.warehouse['items'][0].grams == 10 }")
+        def context(now):
+            return QuickStatus(printer, now)
+        for now in range(10):
+            self.assertTrue(read_state(names, context(now)))
+        warehouse.assert_not_called()
+        sensor.assert_not_called()
+        snapshot = context(10)
+        self.assertTrue(read_state(value, snapshot))
+        self.assertIs(snapshot[" warehouse "], stock)  # borrow; key spelling does not reread
+        replacement = {"items": [{"grams": 20}]}
+        warehouse.return_value = replacement
+        self.assertTrue(read_state(value, snapshot))  # replacing a publication does not retarget this pass
+        warehouse.assert_called_once_with(10)
+        self.assertFalse(read_state(value, context(11)))
+        replacement["items"][0]["grams"] = 10  # between passes; same object identity
+        self.assertTrue(read_state(value, context(12)))
+        self.assertEqual(warehouse.call_count, 3)
+        sensor.assert_not_called()
+
+    def test_status_helpers_and_private_slots_do_not_shadow_dotted_provider_names(self):
+        from types import SimpleNamespace
+        from feather.quick.templates import QuickStatus, QuickTemplates
+        provider = SimpleNamespace(get_status=lambda now: {"version": "1.4"})
+        names = ("release", "_values", "_eventtime")
+        printer = SimpleNamespace(lookup_object=dict.fromkeys(names, provider).get)
+        for name in names:
+            with self.subTest(name=name):
+                label = QuickTemplates(None).command("Version { printer.%s.version }" % name)
+                self.assertEqual(label.render(printer=QuickStatus(printer, 1.0)), "Version 1.4")
+
+    def test_quick_filters_and_read_only_expressions_do_not_modify_borrowed_status(self):
+        from types import SimpleNamespace
+        from jinja2 import TemplateError
+        from feather.quick.templates import QuickStatus, QuickTemplates
+        values = {"nested": {"numbers": [3, 1, 2]}}
+        provider = SimpleNamespace(get_status=lambda now: values)
+        status = QuickStatus(SimpleNamespace(lookup_object={"inventory": provider}.get), 1.0)
+        templates = QuickTemplates(None)
+        view = templates.command("{ printer.inventory.nested.numbers|sort|join(',') }")
+        self.assertEqual(view.render(printer=status), "1,2,3")
+        change = templates.command("{ printer.inventory.nested.numbers.append(4) }")
+        with self.assertRaises(TemplateError):
+            change.render(printer=status)
+        self.assertEqual(values, {"nested": {"numbers": [3, 1, 2]}})
+
     def test_default_and_reordered_favorites(self):
         self.assertEqual([item.kind for item in parse_actions(DEFAULT_ACTIONS)], ['LIGHT', 'AIR', 'POWER'])
         entries = parse_actions('My dialog | SHOW_MENU MATERIAL=PLA\nLIGHT\nPOWER')

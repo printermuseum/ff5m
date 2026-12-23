@@ -3,6 +3,7 @@
 ## This file may be distributed under the terms of the GNU GPLv3 license
 
 import logging
+from itertools import islice
 
 from ff5m_ui.home.actions import QUICK
 from ff5m_ui.print_state import PrintState
@@ -10,15 +11,16 @@ from ff5m_ui.screen import ScreenDialog, ScreenPage
 from timelapse_state import TimelapsePhase
 from ui.lazy import LazyModule
 from .actions import QuickCommand as Key, action
-from .config import MAX_ACTIONS, MAX_SHORTCUTS, load_actions, render_command, render_label
+from .config import MAX_ACTIONS, MAX_SHORTCUTS, PICKER_PAGE_SIZE, load_actions, render_command, render_label
 from .hardware import circulation_state, light_state, stock_model
-from .templates import read_state
+from .templates import QuickStatus, read_state, release_quick_status
 
 
 quick_ui = LazyModule("feather.quick.page")
 AIR_COMMANDS = {"OFF": "AIR_CIRCULATION_STOP", "INTERNAL": "AIR_CIRCULATION_INTERNAL",
                 "EXTERNAL": "AIR_CIRCULATION_EXTERNAL"}
 PENDING_DELAY = 0.5
+PICKER_POLL_INTERVAL = 1.0
 QUEUED_NOTICE = "PRINTER BUSY. ACTION QUEUED UNTIL COMMANDS FINISH"
 
 
@@ -30,6 +32,14 @@ QUICK_SETTINGS = {ScreenPage.IDLE_HOME: QUICK_ON_HOME,
 
 def _button(key, label, payload=None, state="enabled"):
     return action(key, payload), label, state
+
+
+def _command_text(source, template, status, **arguments):
+    text = render_command(source, template, status, **arguments)
+    # Dispatch may yield to another reactor pass. Keep the rendered command,
+    # not references to an old provider inventory on the caller's stack.
+    release_quick_status(status)
+    return text
 
 
 class QuickActionsPagesMixin:
@@ -64,7 +74,8 @@ class QuickActionsPagesMixin:
         command = instance.resolve_action(wire)
         return command is not None and command.key in (
             Key.CLOSE, Key.PAGE, Key.MENU, Key.SUBMENU, Key.AIR, Key.POWER,
-            Key.CONFIRM_POWER, Key.MACRO, Key.NUMBER, Key.TOGGLE, Key.LIGHT, Key.SET_AIR)
+            Key.CONFIRM_POWER, Key.MACRO, Key.NUMBER, Key.TOGGLE, Key.LIGHT, Key.SET_AIR,
+            Key.PICKER, Key.PICK)
 
     def _quick_page_changed(self, old, new):
         # Printing and paused are two states of the same visible surface.
@@ -72,9 +83,10 @@ class QuickActionsPagesMixin:
             self._retire_quick_actions(paint=False)
 
     def _quick_status(self, eventtime):
-        # Only the existing cached GetStatusWrapper, never its action helpers.
         macro = self.printer.lookup_object("gcode_macro", None)
-        return {} if macro is None else macro.create_template_context(eventtime)["printer"]
+        if macro is None:
+            return {}
+        return QuickStatus(self.printer, eventtime)
 
     def _quick_commands(self, eventtime):
         return self.gcode.get_status(eventtime)["commands"]
@@ -149,7 +161,9 @@ class QuickActionsPagesMixin:
         if entry.kind == "MENU":
             return _button(Key.SUBMENU, label + " ›", path)
         waiting = path in self.quick_pending
-        key = {"TOGGLE": Key.TOGGLE, "NUMBER": Key.NUMBER}.get(entry.kind, Key.MACRO)
+        key = {"TOGGLE": Key.TOGGLE, "NUMBER": Key.NUMBER, "PICKER": Key.PICKER}.get(entry.kind, Key.MACRO)
+        if entry.kind == "PICKER":
+            label += " ›"
         if self._quick_pending_visible(path, now):
             return _button(key, (label, "PENDING"), path, "busy")
         available = self._quick_registered(entry.command, commands)
@@ -163,13 +177,17 @@ class QuickActionsPagesMixin:
                 label = (label, entry.disabled_hint)
         return _button(key, label, path, "busy" if waiting else "enabled" if available else "disabled")
 
-    def _quick_content(self, mode, choice=None, *, eventtime=None, page=0, anchor=None):
+    def _quick_content(self, mode, choice=None, *, eventtime=None, page=0, anchor=None, previous=None):
         now = self.reactor.monotonic() if eventtime is None else eventtime
         scope = self._quick_print_scope(now)
         if mode in ("power", "confirm") and not self._quick_power_allowed(now):
             # A job can start while a power dialog is visible.
             mode, choice = "menu", None
         commands = self._quick_commands(now)
+        if mode == "picker":
+            # A user opening/paging the picker has already sampled it, too.
+            self._quick_picker_due = now + PICKER_POLL_INTERVAL
+            return self._quick_picker_content(choice, now, scope, commands, page, previous)
         title, lines, tone = "QUICK ACTIONS", (), "info"
         footer = (_button(Key.CLOSE, "CLOSE"),)
         items = []
@@ -299,15 +317,23 @@ class QuickActionsPagesMixin:
         if not self._quick_enabled(self.page):
             self._retire_quick_actions()
             return
-        content = self._quick_content(instance.content["mode"], instance.content["choice"],
-                                      eventtime=eventtime, page=instance.content["page"])
+        previous = instance.content
+        # Share the normal Quick label/value refresh. Even if the screen calls
+        # back early (e.g. after a lifecycle transition), don't read/copy the
+        # provider again. Explicit actions (no eventtime) and dispatch guards
+        # are intentionally immediate; no second timer or status cache.
+        if (previous["mode"] == "picker" and eventtime is not None
+                and eventtime < self._quick_picker_due):
+            return
+        content = self._quick_content(previous["mode"], previous["choice"],
+                                      eventtime=eventtime, page=previous["page"], previous=previous)
         # The periodic screen tick observes fresh values every second. Only a
         # changed display or action state needs a new dialog tree.
         if content != instance.content:
             self._show_dialog(ScreenDialog.QUICK_ACTIONS, content=content)
 
     def _quick_command_selection(self, entry, now, status=None):
-        if entry.kind not in ("MACRO", "TOGGLE", "NUMBER"):
+        if entry.kind not in ("MACRO", "TOGGLE", "NUMBER", "PICKER"):
             return None
         source, template = entry.command, entry.on_template
         commands = self._quick_commands(now)
@@ -397,11 +423,14 @@ class QuickActionsPagesMixin:
                     raise RuntimeError("Unable to queue Quick Action")
             if close:
                 self._retire_quick_actions()
-            self._refresh_quick_actions()
-            self.reactor.register_callback(show_pending, started + PENDING_DELAY)
             if queued:
+                self._refresh_quick_actions()
+                self.reactor.register_callback(show_pending, started + PENDING_DELAY)
                 self._toast(QUEUED_NOTICE)
             else:
+                # The pending key already rejects repeat taps. Fast commands
+                # need only their final refresh; if a macro yields, the normal
+                # Quick tick can show PENDING without a per-command callback.
                 self._quick_complete_command(command)
         finally:
             if not queued:
@@ -417,7 +446,7 @@ class QuickActionsPagesMixin:
             return
         intent, template, status = selection
         try:
-            command = render_command(intent[0], template, status, **arguments)
+            command = _command_text(intent[0], template, status, **arguments)
         except Exception as exc:
             raise ValueError("Quick %s: %s" % (entry.label, exc)) from exc
 
@@ -428,6 +457,68 @@ class QuickActionsPagesMixin:
             return selected is not None and selected[0] == intent
 
         self._quick_run_command(path, command, available, close=not entry.keep_open)
+
+    def _quick_picker_content(self, path, now, scope, commands, page, previous):
+        status = self._quick_status(now)
+        entry = self._quick_entry(path, scope, status, {})
+        if (entry is None or entry.kind != "PICKER" or
+                entry.enabled_if is not None and read_state(entry.enabled_if, status) is not True):
+            return self._quick_content("submenu", path[:-1], eventtime=now, anchor=path[-1])
+        rows = entry.picker.rows(status)
+        count = len(rows) if rows else 0
+        pages = max(1, (count + PICKER_PAGE_SIZE - 1) // PICKER_PAGE_SIZE)
+        page = min(max(0, page), pages - 1)
+        items = []
+        registered = self._quick_registered(entry.command, commands)
+        # Only the previous four visible identities are kept. Unchanged rows
+        # reuse their validated command descriptors, never an old status value.
+        old_actions = {row[0].payload[1]: row[0] for row in previous["items"]} if previous else {}
+        visible = islice(rows.items(), page * PICKER_PAGE_SIZE, (page + 1) * PICKER_PAGE_SIZE) if rows else ()
+        for key, row in visible:
+            # The wire identity uses the key, never the offset in this snapshot.
+            command = old_actions.get(key) or action(Key.PICK, (path, key))
+            title, subtitle, icon = entry.picker.display(row, status)
+            pending = (Key.PICK, path, key)
+            if self._quick_pending_visible(pending, now):
+                subtitle = "PENDING"
+            items.append((command, (title, subtitle),
+                          "busy" if pending in self.quick_pending else "enabled" if registered else "disabled", icon))
+        footer = previous["footer"] if previous else (
+            _button(Key.SUBMENU, "BACK", path[:-1]) if len(path) > 1 else _button(Key.MENU, "BACK"),)
+        return {"mode": "picker", "choice": path, "title": render_label(entry, status),
+                "lines": () if count else ("DATA UNAVAILABLE" if rows is None else "NO ITEMS",),
+                "tone": "info", "items": tuple(items), "footer": footer, "layout": (),
+                "page": page, "pages": pages}
+
+    def _quick_pick(self, path, key, now):
+        def find(eventtime):
+            status = self._quick_status(eventtime)
+            entry = self._quick_entry(path, self._quick_print_scope(eventtime), status, {})
+            if entry is None or entry.kind != "PICKER":
+                return None
+            chosen = self._quick_command_selection(entry, eventtime, status)
+            if chosen is None:
+                return None
+            rows = entry.picker.rows(status)
+            return (entry, chosen) if rows is not None and key in rows else None
+
+        pending = (Key.PICK, path, key)
+        if pending in self.quick_pending:
+            return
+        found = find(now)
+        if found is None:
+            self._refresh_quick_actions()
+            return
+        entry, (intent, template, status) = found
+        # Only the validated key is dispatch data; remote display strings never
+        # become command arguments. Capture the user's intent before queuing.
+        command = _command_text(intent[0], template, status, item={entry.picker.key: key})
+
+        def available(eventtime):
+            current = find(eventtime)
+            return current is not None and current[1][0] == intent
+
+        self._quick_run_command(pending, command, available, close=not entry.keep_open)
 
     def _quick_number_entry(self, path, now):
         status = self._quick_status(now)
@@ -496,7 +587,7 @@ class QuickActionsPagesMixin:
             return
         if key == Key.MENU:
             mode = instance.content["mode"]
-            anchor = (instance.content["choice"][0] if mode == "submenu" else
+            anchor = (instance.content["choice"][0] if mode in ("submenu", "picker") else
                       next((i for i, e in enumerate(self.quick_actions) if e.kind == mode.upper()), None))
             self._quick_show("menu", anchor=anchor)
             return
@@ -504,9 +595,14 @@ class QuickActionsPagesMixin:
             self._quick_show("air" if key == Key.AIR else "power")
             return
         now = self.reactor.monotonic()
-        if key in (Key.SUBMENU, Key.MACRO, Key.TOGGLE, Key.NUMBER):
+        if key == Key.PICK:
+            if (instance.content["mode"] == "picker" and value[0] == instance.content["choice"]
+                    and any(spec[0] == invoked for spec in instance.content["items"])):
+                self._quick_pick(value[0], value[1], now)
+            return
+        if key in (Key.SUBMENU, Key.MACRO, Key.TOGGLE, Key.NUMBER, Key.PICKER):
             scope = self._quick_print_scope(now)
-            current = instance.content["choice"] if instance.content["mode"] == "submenu" else ()
+            current = instance.content["choice"] if instance.content["mode"] in ("submenu", "picker") else ()
             status, conditions = self._quick_status(now), {}
             entry = self._quick_entry(value, scope, status, conditions)
             if entry is None or (current and self._quick_entry(current, scope, status, conditions) is None):
@@ -515,6 +611,9 @@ class QuickActionsPagesMixin:
             if key == Key.SUBMENU:
                 returning = current and value == current[:-1]
                 self._quick_show("submenu", value, anchor=current[-1] if returning else None)
+            elif key == Key.PICKER:
+                if entry.kind == "PICKER" and self._quick_command_selection(entry, now, status) is not None:
+                    self._quick_show("picker", value)
             elif key == Key.NUMBER:
                 self._quick_edit_number(value, entry, now, status)
             else:
