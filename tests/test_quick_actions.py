@@ -96,13 +96,37 @@ end"""
         self.assertFalse(read_state(field.condition, status))
         cfg['variable_cq_max'] = '50'
         self.assertTrue(read_state(field.condition, status))
-        self.assertEqual(field.number.start(status), '45')
+        self.assertEqual(field.number.start(status, field.number.resolve(status)), '45')
         for draft, expected in (('0', 0), ('48', 48), ('70', 50)):
             typed = field.number.spec.parse(draft)
             self.assertEqual(render_command(field.command, field.on_template, status, value=typed),
                              'SET_HEATER_TEMPERATURE HEATER=chamber TARGET=%d' % expected)
         status['webhooks']['state'] = 'shutdown'
         self.assertFalse(read_state(field.condition, status))
+
+    def test_one_typed_numeric_bound_expression_must_make_a_reachable_keypad(self):
+        def field(options):
+            return parse_actions('LIGHT', 'number "OFFSET"\n'+options+
+                                 '\ngcode: USER_MENU VALUE={value}\nend')[1].number
+        for options in ('max: { 1 }{ 2 }', 'min: { bad[ }', 'min: 1 degree',
+                        'min: { printer.low }\nmax: 2.5'):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                field(options)
+        integer = field('min: { printer.low }\nmax: { printer.high }')
+        for low, high in ((1, None), (1, True), (1, '12'), (1, []), (1, float('inf')),
+                          (float('nan'), 2), (5, 4), (0, 2.5), (0, 10**14)):
+            with self.subTest(low=low, high=high):
+                self.assertFalse(integer.accepts(1, {'low':low, 'high':high}))
+        for low, high, first in ((2, 5.0, '2'), (-4, -2, '-2'), (-4, 3, '0'), (0, 0, '0')):
+            status = {'low':low, 'high':high}
+            spec = integer.resolve(status)
+            self.assertEqual(integer.start(status, spec), first)
+            self.assertTrue(integer.accepts(spec.parse(first), status))
+        decimals = field('type: float\ndecimals: 8\nmin: { printer.low }')
+        status = {'low': 1e-8}
+        self.assertEqual(decimals.start(status, decimals.resolve(status)), '0.00000001')
+        self.assertFalse(decimals.accepts(1, {'low': 1e-9}))
+        self.assertFalse(decimals.accepts(1, {}))
 
     def test_invalid_actions_are_rejected_instead_of_executed(self):
         for value in ('', 'LIGHT\nLIGHT', 'not_a_macro', ' | TEST',

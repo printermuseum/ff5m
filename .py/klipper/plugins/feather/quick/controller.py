@@ -451,7 +451,9 @@ class QuickActionsPagesMixin:
                 self._refresh_quick_actions()
 
     def _quick_run_entry(self, path, entry, now, status=None, **arguments):
-        if path in self.quick_pending:
+        # Only the numeric editor supplies a parsed value; a stale macro wire
+        # for this path must not execute a number action.
+        if path in self.quick_pending or (entry.kind == "NUMBER" and "value" not in arguments):
             return
         selection = self._quick_command_selection(entry, now, status)
         if selection is None:
@@ -467,7 +469,8 @@ class QuickActionsPagesMixin:
             status = self._quick_status(eventtime)
             current = self._quick_entry(path, self._quick_print_scope(eventtime), status, {})
             selected = self._quick_command_selection(current, eventtime, status) if current is not None else None
-            return selected is not None and selected[0] == intent
+            return (selected is not None and selected[0] == intent and current.kind == entry.kind
+                    and (current.kind != "NUMBER" or current.number.accepts(arguments["value"], status)))
 
         self._quick_run_command(path, command, available, close=not entry.keep_open)
 
@@ -551,7 +554,12 @@ class QuickActionsPagesMixin:
             self._refresh_quick_actions()
             return
         try:
-            draft = entry.number.start(status)
+            spec = entry.number.resolve(status)
+        except Exception:
+            self._toast("LIMITS UNAVAILABLE")
+            return
+        try:
+            draft = entry.number.start(status, spec)
         except Exception:
             self._toast("INITIAL VALUE UNAVAILABLE")
             return
@@ -570,6 +578,10 @@ class QuickActionsPagesMixin:
                 self._toast("ACTION NO LONGER AVAILABLE")
             else:
                 current, snapshot = selected
+                if not current.number.accepts(value, snapshot):
+                    self._quick_leave_number(path)
+                    self._toast("CHECK CURRENT LIMITS")
+                    return
                 if current.keep_open:
                     self._quick_leave_number(path)
                 self._quick_run_entry(path, current, when, snapshot, value=value)
@@ -577,7 +589,7 @@ class QuickActionsPagesMixin:
         # A previous action notice must not cover the keypad's confirmation target.
         if self.toast_message:
             self._hide_toast()
-        edit_number(self, render_label(entry, status), entry.number, draft, path, finish)
+        edit_number(self, render_label(entry, status), spec, draft, path, finish)
 
     def _quick_light_command(self, now):
         on = self._quick_light_state(now)

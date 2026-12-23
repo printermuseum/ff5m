@@ -115,6 +115,62 @@ class QuickNumberTest(unittest.TestCase):
                     q.release_dispatcher(h,mutex,waiting)
                 self.assertEqual(h.gcode.commands,['USER_MENU Z=0.25'] if change=='ok-queue' else [])
 
+    def test_live_limits_only_read_on_open_ok_and_dispatch(self):
+        for change in ('valid', 'before-open', 'before-ok', 'while-queued', 'missing-in-queue'):
+            with self.subTest(change=change):
+                h, c = screen(favorites="LIGHT", extra='''number "SET AMOUNT"
+min: { printer["gcode_macro FILTER"].low }
+max: { printer["gcode_macro FILTER"].high }
+initial: { printer["gcode_macro FILTER"].amount }
+keep_open: yes
+gcode: USER_MENU AMOUNT={value}
+end''')
+                provider = h.hardware['gcode_macro FILTER']
+                live = provider.status
+                live.update(low=0, high=50, amount=40)
+                reads = []
+                original = provider.get_status
+                def observed(now):
+                    reads.append(now)
+                    return original(now)
+                provider.get_status = observed
+                self.press(h, c, 'nav.quick')
+                for t in range(10):
+                    h._update_cycle(h.reactor.now+t)
+                self.assertEqual(len(reads), 0)
+                if change == 'before-open':
+                    del live['high']
+                self.press(h, c, action(Key.NUMBER, (1,)))
+                self.assertEqual(len(reads), 1)  # two bounds and initial, one status read
+                if change == 'before-open':
+                    self.assertEqual(h._current_dialog(), ScreenDialog.QUICK_ACTIONS)
+                    self.assertEqual(h.toast_message, 'LIMITS UNAVAILABLE')
+                    self.assertFalse(h.gcode.commands)
+                    continue
+                self.assertTrue(c.latest.has_text('WHOLE NUMBER   MIN 0   MAX 50'))
+                for t in range(10):
+                    h._update_cycle(h.reactor.now+t)
+                self.assertEqual(len(reads), 1)
+                if change == 'before-ok':
+                    live['high'] = 35
+                queue = support.QuickWorkflowTest()
+                mutex, waiting = queue.hold_dispatcher(h)
+                self.press(h, c, 'quick.key.confirm')
+                self.assertEqual(len(reads), 2)
+                if change == 'before-ok':
+                    self.assertFalse(waiting)
+                    self.assertEqual(h.toast_message, 'CHECK CURRENT LIMITS')
+                else:
+                    self.assertEqual(len(waiting), 1)
+                    if change == 'while-queued':
+                        live['low'] = 45
+                    if change == 'missing-in-queue':
+                        del live['high']
+                    queue.release_dispatcher(h, mutex, waiting)
+                    self.assertEqual(len(reads), 3)
+                expected = ['USER_MENU AMOUNT=40'] if change == 'valid' else []
+                self.assertEqual(h.gcode.commands, expected)
+
     def test_withdrawn_nested_number_uses_root_pagination_not_the_child_index(self):
         root_commands = '\n'.join('command "ROOT %02d": USER_MENU' % i for i in range(20))
         for index in (0, 15):

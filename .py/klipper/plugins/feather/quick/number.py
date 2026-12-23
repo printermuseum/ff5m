@@ -5,11 +5,33 @@ from typing import NamedTuple
 
 from ui.numeric_input import NumericInputSpec
 
+from .templates import numeric_text
+
+
+def _spec(mode, digits, bounds):
+    spec = NumericInputSpec(mode, *bounds, max_length=14, fraction_digits=digits)
+    # The decimal key writes 0. or -0., even if the config omitted zero.
+    for text in bounds:
+        if text is not None:
+            spec.parse("0" + text if text.startswith(".") else
+                       "-0" + text[1:] if text.startswith("-.") else text)
+    return spec
+
+
+def _bound_text(value):
+    # A missing expression is *not* an omitted bound. Never coerce bool or text.
+    if type(value) not in (int, float):
+        raise ValueError("number bound must resolve to a number")
+    if type(value) is float and value.is_integer():
+        value = int(value)
+    return str(numeric_text(value))
+
 
 class NumberField(NamedTuple):
     spec: NumericInputSpec
     initial: str
     template: object
+    bounds: tuple
 
     @classmethod
     def from_config(cls, fields, templates):
@@ -21,33 +43,60 @@ class NumberField(NamedTuple):
                                    or len(digits) != 1 or not digits.isdigit() or int(digits) > 8):
             raise ValueError("decimals must be 0–8 and requires type: float")
         mode = "integer" if kind == "int" else "decimal"
-        spec = NumericInputSpec(mode, fields.get("min"), fields.get("max"), max_length=14, fraction_digits=digits)
-        # Bounds as well as an explicit literal initial must be reachable on this keypad.
+        literal, dynamic = [], []
         for key in ("min", "max"):
-            if key in fields:
-                literal = fields[key]
-                # The decimal key writes 0. or -0., even if the config omitted zero.
-                spec.parse(("0" + literal if literal.startswith(".") else
-                            "-0" + literal[1:] if literal.startswith("-.") else literal))
-        default = (fields["min"] if spec.minimum is not None and spec.minimum > 0 else
-                   fields["max"] if spec.maximum is not None and spec.maximum < 0 else "0")
-        initial = fields.get("initial", default)
-        if len(initial) > 256:
-            raise ValueError("number initial may contain up to 256 characters")
-        template = templates.command(initial, numeric=True)
-        if template is None:
-            spec.parse(initial)
-        return cls(spec, initial, template)
+            text = fields.get(key)
+            expression = text is not None and text.startswith(templates.env.variable_start_string)
+            # state() compiles one typed expression; boolean handling is separate.
+            dynamic.append(templates.state(text) if expression else None)
+            literal.append(None if expression else text)
+        spec = _spec(mode, digits, literal)
+        initial = fields.get("initial")
+        if initial is None and not any(dynamic):
+            initial = (literal[0] if spec.minimum is not None and spec.minimum > 0 else
+                       literal[1] if spec.maximum is not None and spec.maximum < 0 else "0")
+        template = None
+        if initial is not None:
+            if len(initial) > 256:
+                raise ValueError("number initial may contain up to 256 characters")
+            template = templates.command(initial, numeric=True)
+            if template is None:
+                spec.parse(initial)
+        return cls(spec, initial, template, tuple(zip(literal, dynamic)) if any(dynamic) else ())
 
-    def start(self, status):
-        text = self.template.render(printer=status).strip() if self.template is not None else self.initial
+    def resolve(self, status):
+        if not self.bounds:
+            return self.spec
+        texts = [literal if expr is None else _bound_text(expr(printer=status))
+                 for literal, expr in self.bounds]
+        return _spec(self.spec.mode, self.spec.fraction_digits, texts)
+
+    def accepts(self, value, status):
+        # The keypad already parsed the draft. Recheck its numeric value, not
+        # str(float): spelling/precision (e.g. 1e-8) can change on conversion.
+        if type(value) not in (int, float):
+            return False
+        try:
+            spec = self.resolve(status)
+            return ((spec.minimum is None or value >= spec.minimum)
+                    and (spec.maximum is None or value <= spec.maximum))
+        except Exception:
+            return False
+
+    def start(self, status, spec):
+        if self.initial is None:
+            value = (spec.minimum if spec.minimum is not None and spec.minimum > 0 else
+                     spec.maximum if spec.maximum is not None and spec.maximum < 0 else 0)
+            text = _bound_text(value)
+        else:
+            text = self.template.render(printer=status).strip() if self.template is not None else self.initial
         # parse accepts a locale comma; the keypad edits only a decimal point.
         text = text.replace(",", ".")
-        self.spec.parse(text)
+        spec.parse(text)
         return text
 
 
-def edit_number(host, title, field, initial, path, finish):
+def edit_number(host, title, spec, initial, path, finish):
     from ui import PAGE_CHROME_CONTRACT, Rect, SCREEN_WIDTH, SCREEN_HEIGHT, bind
     from ui.header import WireAction
     from ff5m_ui.numeric_keypad import create_keypad_popup
@@ -57,7 +106,6 @@ def edit_number(host, title, field, initial, path, finish):
                (*"0123456789", "decimal", "sign", "backspace", "cancel", "confirm")}
     bounds = Rect(*PAGE_CHROME_CONTRACT.content_bounds(getattr(host.renderer, "screen_width", SCREEN_WIDTH),
                                                        getattr(host.renderer, "screen_height", SCREEN_HEIGHT)))
-    spec = field.spec
     subtitle = "WHOLE NUMBER" if spec.mode == "integer" else "DECIMAL"
     if spec.minimum is not None or spec.maximum is not None:
         subtitle += "   " + ("MIN %s" % spec.minimum if spec.minimum is not None else "") + (

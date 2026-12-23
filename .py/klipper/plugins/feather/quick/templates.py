@@ -65,7 +65,7 @@ class _ReadOnlyEnvironment(ImmutableSandboxedEnvironment):
         return super().call_binop(context, operator, left, right)
 
 
-def _numeric_gcode_text(value):
+def numeric_text(value):
     # Traditional G-code reads the E in 1e-5 as another axis. Keep the
     # input numeric inside Jinja; only change how its final result is printed.
     if not isinstance(value, float):
@@ -109,7 +109,7 @@ class QuickTemplates:
             self._output(source)
             if numeric:
                 if self.number_env is None:
-                    self.number_env = self.env.overlay(finalize=_numeric_gcode_text)
+                    self.number_env = self.env.overlay(finalize=numeric_text)
                 return self.number_env.from_string(source)
             return self.env.from_string(source)
         except TemplateError as exc:

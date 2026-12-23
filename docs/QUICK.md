@@ -82,6 +82,7 @@ This example requires those actual objects and commands; they are not supplied b
 ```ini
 [gcode_macro QUICK_NOTE]
 variable_amount: 10
+variable_limit: 100
 gcode:
   SET_GCODE_VARIABLE MACRO=QUICK_NOTE VARIABLE=amount VALUE={params.AMOUNT|int}
 
@@ -90,14 +91,14 @@ quick_actions_append:
   label "AMOUNT": { printer["gcode_macro QUICK_NOTE"].amount }
   number "SET AMOUNT"
     min: 0
-    max: 100
+    max: { printer["gcode_macro QUICK_NOTE"].limit }
     initial: { printer["gcode_macro QUICK_NOTE"].amount }
     keep_open: yes
     gcode: QUICK_NOTE AMOUNT={value}
   end
 ```
 
-This harmless example stores a number in a macro variable. A `number` button opens Feather's keypad. The default type is `int`; use `type: float` and, optionally, `decimals: 2` for decimal input. Bounds are optional literal numbers and the keypad accepts up to 14 characters including sign and decimal point. If `initial` is omitted, the initial value is zero or the nearest bound. An open draft never changes with telemetry. **CANCEL** returns without sending anything; **OK** substitutes the validated input as the numeric `value` in the G-code argument.
+This harmless example stores a number in a macro variable. A `number` button opens Feather's keypad. The default type is `int`; use `type: float` and, optionally, `decimals: 2` for decimal input. Both bounds are optional. Use a fixed number such as `max: 100`, or read a numeric limit as above. The keypad shows the bounds at opening and accepts up to 14 characters including sign and decimal point. If a limit becomes unreadable or excludes your input before the command runs, nothing is sent; reopen the keypad to see the current range. If `initial` is omitted, the initial value is zero or the nearest bound. An open draft never changes with telemetry. **CANCEL** returns without sending anything; **OK** substitutes the validated input as the numeric `value` in the G-code argument.
 
 ## Choose when a button is available
 
