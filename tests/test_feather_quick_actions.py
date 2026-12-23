@@ -672,6 +672,29 @@ end""")
                 self.assertEqual(host.toast_message, 'ACTION COMPLETE')
                 self.assertEqual(capture.latest.button(wire).label, 'LIGHT: OFF')
 
+    def test_queued_compact_command_keeps_its_pending_line_and_neighbor_target(self):
+        for keep_open in ("yes", "no"):
+            with self.subTest(keep_open=keep_open):
+                host, cap = screen(favorites="LIGHT", extra=(
+                    'row\ncommand "ПРОФИЛЬ"\nkeep_open: %s\ngcode: USER_MENU\nend\ncommand "B": FILTER_ON\nend' % keep_open))
+                q = quick_hitbox(host)
+                click(host, q.x + 3, q.y + 3)
+                button = cap.latest.button(action(Key.MACRO, (1,)).wire_id).bounds
+                neighbor = action(Key.MACRO, (2,)).wire_id
+                before = cap.latest.button(neighbor).bounds
+                mutex, jobs = self.hold_dispatcher(host)
+                click(host, button.x + button.width//2, button.y + button.height//2)
+                if keep_open == "no":
+                    q = quick_hitbox(host)
+                    click(host, q.x + 3, q.y + 3)
+                self.advance_dispatcher(host, .51)
+                self.assertTrue(cap.latest.has_text('ПРОФИЛЬ'))
+                self.assertTrue(cap.latest.has_text('PENDING'))
+                self.assertEqual(cap.latest.button(neighbor).bounds, before)
+                self.release_dispatcher(host, mutex, jobs)
+                self.assertEqual(host.gcode.commands, ['USER_MENU'])
+                self.assertEqual(cap.latest.button(neighbor).bounds, before)
+
     def test_quick_light_finishing_before_half_a_second_never_draws_pending(self):
         host, capture = self.open()
         mutex, pending = self.hold_dispatcher(host)

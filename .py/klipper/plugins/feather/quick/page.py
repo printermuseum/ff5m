@@ -20,7 +20,7 @@ from ui.layout_helpers import (CONTENT_BOTTOM, DIALOG_BUTTON_GAP, DIALOG_BUTTON_
 from ff5m_ui.dialogs import dialog_page
 from ff5m_ui.keys import AppPage
 from .actions import QuickCommand, action
-from .config import MAX_LABEL_LENGTH, PICKER_PAGE_SIZE
+from .config import MAX_ACTIONS, MAX_LABEL_LENGTH, MAX_SHORTCUTS, PICKER_PAGE_SIZE
 
 
 FONT = "JetBrainsMono Bold 8pt"
@@ -105,6 +105,7 @@ class _Panel(NamedTuple):
     rows: int
     divider: bool
     item_width: int
+    row_height: int
     hint_slots: tuple
 
 
@@ -114,17 +115,44 @@ def _caption_width(metrics, revision, caption):
     return metrics.text_width(caption, FONT) + BUTTON_TEXT_INSETS
 
 
+def _declared_caption(entry):
+    # Dynamic values and toggle states must not move existing tap targets.
+    text = "W" * MAX_LABEL_LENGTH if entry.label_template is not None else entry.label
+    if entry.kind == "TOGGLE":
+        return text + ": UNKNOWN"
+    if entry.kind in ("MENU", "PICKER"):
+        return text + " ›"
+    return text
+
+
+def _button_height(entry, cell=None, inline_hint=True):
+    # The Button omits its subtitle if its ink and the two 2px borders
+    # do not fit. Reserve its tallest declared face, never a live value.
+    if entry.kind in ("LABEL", "SEPARATOR"):
+        return COMPACT_HEIGHT
+    metrics = get_font_metrics()
+    caption = _declared_caption(entry)
+    wraps = cell is not None and _caption_width(metrics, metrics.revision, caption) > cell
+    hint = entry.disabled_hint if inline_hint else ""
+    # A closed menu can reopen while its command is still queued.
+    pending = entry.kind in ("TOGGLE", "MACRO", "NUMBER")
+    if not (wraps or hint or pending):
+        return COMPACT_HEIGHT
+    face = metrics.metric(FONT)
+    ascii_ink = face.ascii_bottom - face.ascii_top
+    caption_ink = (face.glyph_height if entry.label_template is not None or not caption.isascii()
+                   else ascii_ink)
+    second_ink = max(caption_ink if wraps else 0,
+                     (ascii_ink if hint.isascii() else face.glyph_height) if hint else 0,
+                     ascii_ink if pending else 0)
+    return max(COMPACT_HEIGHT, caption_ink + second_ink + 4)
+
+
 def _wrap_width(members):
     metrics = get_font_metrics()
     width = WRAP_MIN_WIDTH
     for _, entry in members:
-        # Keep each control in the same place across telemetry/queued states.
-        # A template may return any caption within the public length limit.
-        text = "W" * MAX_LABEL_LENGTH if entry.label_template is not None else entry.label
-        if entry.kind == "TOGGLE":
-            text += ": UNKNOWN"
-        elif entry.kind in ("MENU", "PICKER"):
-            text += " ›"
+        text = _declared_caption(entry)
         width = max(width, _caption_width(metrics, metrics.revision, text))
         if entry.disabled_hint:
             width = max(width, _caption_width(metrics, metrics.revision, entry.disabled_hint))
@@ -172,40 +200,62 @@ def select_page(entries, page, *, submenu, anchor=None, wide_grid=False):
     """Split only at visual row boundaries. BACK finds the previous child."""
     explicit = any(e.layout for _, e in entries)
     wide_grid = wide_grid and not explicit
+    ordinary = not (explicit or wide_grid or any(e.kind == "SEPARATOR" for _, e in entries))
+    taller = {}
+    if ordinary:
+        for i, entry in entries:
+            height = _button_height(entry)
+            if height > COMPACT_HEIGHT:
+                taller[i] = height
+        # The original short menu can compact its readouts without paging.
+        # Only replace that layout when an actual button needs more room.
+        if not taller and len(entries) <= (MAX_SHORTCUTS if submenu else MAX_ACTIONS):
+            return entries, (), 0, 1
     pages = [[]]
     used = 0
     for group, row, divide in _group_rows(entries, explicit=explicit, submenu=submenu):
         gap = (DIVIDER_HEIGHT if divide else COMPACT_GAP) if used else 0
         hint_slots = ()
+        cell = None
         if wide_grid or (group and group[0] == "ROW"):
             # Page boundaries are independent of telemetry. Reserve a detail line
             # only if this particular guard could overflow its fixed-width cell.
             cell = _fixed_cell(2 if wide_grid else len(row))
             hint_slots = tuple(i for i, pair in enumerate(row)
                                if pair[1].disabled_hint and _wrap_width([pair]) > cell)
-        height = COMPACT_HEIGHT + len(hint_slots) * HINT_HEIGHT
+        if ordinary:
+            track = 24 if taller and row[0][1].kind == "LABEL" else max(taller.get(i, COMPACT_HEIGHT) for i, _ in row)
+        else:
+            track = max(_button_height(entry, cell, i not in hint_slots) for i, (_, entry) in enumerate(row))
+        height = track + len(hint_slots) * HINT_HEIGHT
         if used and used + gap + height > BODY_LIMIT:
             pages.append([])
             used = gap = 0
         if anchor is not None and any(i == anchor for i, _ in row):
             page = len(pages) - 1
-        pages[-1].append((group, row, divide, hint_slots))
+        pages[-1].append((group, row, divide, track, hint_slots))
         used += gap + height
     page = min(max(0, page), len(pages) - 1)
     visible = pages[page]
-    selected = [pair for _, row, _, _ in visible for pair in row]
-    if not explicit and not wide_grid and not any(divide for _, _, divide, _ in visible[1:]):
+    selected = [pair for _, row, _, _, _ in visible for pair in row]
+    plain = not explicit and not wide_grid and not any(divide for _, _, divide, _, _ in visible[1:])
+    if plain and (len(visible) < 4 or not any(track > COMPACT_HEIGHT for _, _, _, track, _ in visible)):
+        # Short default menus already use the larger stock Button.
         return selected, (), page, len(pages)
     layout = []
     previous = None
-    for group, row, divide, hint_slots in visible:
-        if group and group == previous and not divide:
+    for group, row, divide, track, hint_slots in visible:
+        if group and group == previous and not divide and layout[-1].row_height == track:
             panel = layout[-1]
             layout[-1] = panel._replace(count=panel.count + len(row), rows=panel.rows + 1)
         else:
             kind = group[0] if group else "SINGLE" if explicit or submenu else "GRID"
+            if plain:
+                kind = "PLAIN_LIST" if submenu else "PLAIN_GRID"
+                if row[0][1].kind == "LABEL":
+                    track = 24
             layout.append(_Panel(kind, len(row), 1, bool(layout) and divide,
-                                 group[-1] if kind == "WRAP" else 0, hint_slots))
+                                 group[-1] if kind == "WRAP" else 0, track, hint_slots))
         previous = group
     return selected, tuple(layout), page, len(pages)
 
@@ -241,7 +291,7 @@ def _panels(items, layout):
                 yield Spacer().height(COMPACT_GAP)
         specs = [next(controls) for _ in range(panel.count)]
         fixed_cell = (_fixed_cell(panel.count) if panel.kind == "ROW" else
-                      _fixed_cell(2) if panel.kind == "GRID" and panel.hint_slots else None)
+                      _fixed_cell(2) if panel.kind == "GRID" and (panel.hint_slots or panel.row_height > COMPACT_HEIGHT) else None)
         details = []
         for i in panel.hint_slots:
             command, label, state = specs[i]
@@ -253,11 +303,11 @@ def _panels(items, layout):
             else:
                 details.append(None)
         children = [_item(spec, fixed_cell) for spec in specs]
-        if panel.kind == "GRID" and panel.count == 1 and specs[0][0] is not None:
+        if panel.kind in ("GRID", "PLAIN_GRID") and panel.count == 1 and specs[0][0] is not None:
             children.append(Spacer())
-        height = panel.rows * COMPACT_HEIGHT + (panel.rows - 1) * COMPACT_GAP
+        height = panel.rows * panel.row_height + (panel.rows - 1) * COMPACT_GAP
         if panel.kind == "WRAP":
-            yield WrapPanel(*children, item_width=panel.item_width, item_height=COMPACT_HEIGHT,
+            yield WrapPanel(*children, item_width=panel.item_width, item_height=panel.row_height,
                             horizontal_gap=COMPACT_GAP, vertical_gap=COMPACT_GAP).height(height)
         else:
             yield Row(*children, gap=COMPACT_GAP).height(height)
@@ -372,7 +422,7 @@ def create_page(content):
     width = {1: DIALOG_MIN_WIDTH, 2: ROOT_GRID_WIDTH, 3: 658}[columns]
     layout = content.get("layout", ())
     rows = [] if layout else _item_rows(items, columns)
-    if layout:
+    if layout and layout[0].kind not in ("PLAIN_LIST", "PLAIN_GRID"):
         width = PANEL_WIDTH
     dense = bool(layout) or len(rows) >= 4
     padding = COMPACT_PAD if dense else NORMAL_PAD

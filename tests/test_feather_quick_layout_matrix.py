@@ -239,6 +239,130 @@ class QuickLayoutMatrixTest(unittest.TestCase):
             for part in parts:
                 self.assertLessEqual(host.renderer.text_width(part.value, part.font), part.max_width)
 
+    def test_fixed_three_columns_show_distinct_multiline_captions_and_dispatch_the_right_action(self):
+        for state, surface in SURFACES:
+            for prefix, suffixes in (("ПРОФИЛЬ МАТЕРИАЛА / ", "АБВ"), ("MATERIAL PROFILE / ", "ABC")):
+                captions = [prefix + suffix for suffix in suffixes]
+                commands = ("FILTER_ON", "FILTER_OFF", "USER_MENU")
+                cfg = "row\n" + "\n".join('command "%s": %s' % item for item in zip(captions, commands)) + "\nend"
+                host, cap = screen(state=state, favorites="LIGHT", extra=cfg)
+                if state != "idle":
+                    show_print(host, surface)
+                with self.subTest(state=state, prefix=prefix):
+                    for target, command in enumerate(commands):
+                        q = quick_hitbox(host)
+                        click(host, q.x + 3, q.y + 3)
+                        hits = shown_hitboxes(host.renderer)
+                        centers = []
+                        for i, caption in enumerate(captions):
+                            wire = action(Key.MACRO, (i + 1,)).wire_id
+                            r = next(hit for hit in hits if hit.action == wire)
+                            parts = sorted((t for t in cap.latest.texts if t.x == r.x + r.width//2
+                                            and r.y <= t.y < r.y + r.height), key=lambda t: t.y)
+                            self.assertEqual(len(parts), 2)
+                            self.assertEqual("".join(t.value.replace(" ", "") for t in parts), caption.replace(" ", ""))
+                            if prefix.isascii():
+                                self.assertEqual(r.height, 44)  # two shorter ASCII ink boxes already fit
+                            centers.append((r.x + r.width//2, r.y + r.height//2))
+                        self.assertEqual(click(host, *centers[target]), action(Key.MACRO, (target + 1,)).wire_id)
+                        self.assertEqual(host.gcode.commands[-1], command)
+
+    def test_pagination_uses_the_rendered_multiline_track_height(self):
+        # Five ordinary compact rows just fit. Five taller rows must not
+        # squeeze their last control under the navigation footer.
+        for prefix, rows_on_first_page in (("MATERIAL PROFILE / ", 5), ("ПРОФИЛЬ МАТЕРИАЛА / ", 4)):
+            with self.subTest(prefix=prefix):
+                declarations = ['menu "BANK"']
+                for group in range(5):
+                    declarations.append('row')
+                    declarations.extend('command "%s%02d": USER_MENU' % (prefix, 3 * group + i) for i in range(3))
+                    declarations.append('end')
+                host, cap = screen(favorites="LIGHT", extra="\n".join(declarations + ["end"]))
+                q = quick_hitbox(host)
+                click(host, q.x + 2, q.y + 2)
+                self.press(host, cap, action(Key.SUBMENU, (1,)))
+                wires = [action(Key.MACRO, (1, i)).wire_id for i in range(15)]
+
+                def visible():
+                    return [wire for wire in wires if wire in host.renderer.shown_actions()]
+
+                self.assertEqual(visible(), wires[:3 * rows_on_first_page])
+                if rows_on_first_page < 5:
+                    self.press(host, cap, action(Key.PAGE, 1))
+                    self.assertEqual(visible(), wires[3 * rows_on_first_page:])
+                    self.press(host, cap, action(Key.PAGE, 0))
+                    self.assertEqual(visible(), wires[:3 * rows_on_first_page])
+
+    def test_live_fixed_caption_does_not_move_hitboxes_or_replan_on_steady_ticks(self):
+        from unittest.mock import patch
+        from feather.quick import page as quick_page
+        cfg = ('row\ncommand "A": FILTER_ON\ncommand "{ printer.heater_bed.caption }": USER_MENU'
+               '\ncommand "C": FILTER_OFF\nend')
+        host, cap = screen(favorites="LIGHT", extra=cfg)
+        host.heater_bed.status['caption'] = 'SHORT'
+        q = quick_hitbox(host)
+        with patch.object(quick_page, 'select_page', wraps=quick_page.select_page) as plans:
+            click(host, q.x + 2, q.y + 2)
+            bounds = [r for r in shown_hitboxes(host.renderer) if r.action.startswith('quick.')]
+            self.assertEqual(plans.call_count, 1)
+            host.heater_bed.status['caption'] = 'ПРОФИЛЬ МАТЕРИАЛА / Б'
+            host._update_cycle(host.reactor.now + 1)
+            self.assertTrue(cap.latest.has_text('МАТЕРИАЛА / Б'))
+            batches = len(cap.batches)
+            for i in range(2, 12):
+                host._update_cycle(host.reactor.now + i)
+            self.assertEqual(len(cap.batches), batches)
+            self.assertEqual(plans.call_count, 1)
+            self.assertEqual([r for r in shown_hitboxes(host.renderer) if r.action.startswith('quick.')], bounds)
+
+    def test_short_plain_menu_of_readouts_never_gains_a_page_for_its_alphabet(self):
+        for prefix, dynamic in (("LABEL", False), ("МЕТКА", False), ("МЕТКА", True)):
+            with self.subTest(prefix=prefix, dynamic=dynamic):
+                names = [prefix + str(i) for i in range(7)]
+                source = "{ printer.heater_bed.prefix }" if dynamic else prefix
+                cfg = "\n".join('label "%s%d"\nend' % (source, i) for i in range(7))
+                host, cap = screen(favorites="LIGHT", extra=cfg)
+                host.heater_bed.status['prefix'] = prefix
+                q = quick_hitbox(host)
+                click(host, q.x + 2, q.y + 2)
+                self.assertNotIn(action(Key.PAGE, 1).wire_id, host.renderer.shown_actions())
+                self.assertTrue(all(cap.latest.has_text(name) for name in names))
+                self.assertIn(action(Key.LIGHT).wire_id, host.renderer.shown_actions())
+
+    def test_plain_menu_with_tall_button_budgets_full_width_readouts_at_their_actual_height(self):
+        names = ["МЕТКА%d" % i for i in range(5)]
+        body = ('menu "BANK"\n' + "\n".join('label "%s"\nend' % name for name in names)
+                + '\ncommand "ЧЕТЫРЕ"\nenabled_if: false\ndisabled_hint: НЕТ РАЗРЕШЕНИЯ'
+                '\ngcode: USER_MENU\nend\nend')
+        host, cap = screen(favorites="LIGHT", extra=body)
+        q = quick_hitbox(host)
+        click(host, q.x + 2, q.y + 2)
+        self.press(host, cap, action(Key.SUBMENU, (1,)))
+        self.assertNotIn(action(Key.PAGE, 1).wire_id, host.renderer.shown_actions())
+        self.assertTrue(all(cap.latest.has_text(name) for name in names))
+        self.assertTrue(cap.latest.has_text('ЧЕТЫРЕ'))
+        self.assertTrue(cap.latest.has_text('НЕТ РАЗРЕШЕНИЯ'))
+
+    def test_dense_submenu_preserves_its_disabled_caption_and_reason(self):
+        body = ('menu "BANK"\ncommand "ONE": FILTER_ON\ncommand "TWO": FILTER_ON\ncommand "THREE": FILTER_ON'
+                '\ncommand "ЧЕТЫРЕ"\nenabled_if: { printer.heater_bed.allow }'
+                '\ndisabled_hint: НЕТ РАЗРЕШЕНИЯ\ngcode: USER_MENU\nend\nend')
+        host, cap = screen(favorites="LIGHT", extra=body)
+        host.heater_bed.status['allow'] = True
+        q = quick_hitbox(host)
+        click(host, q.x + 2, q.y + 2)
+        self.press(host, cap, action(Key.SUBMENU, (1,)))
+        before = shown_hitboxes(host.renderer)
+        target = action(Key.MACRO, (1, 3)).wire_id
+        host.heater_bed.status['allow'] = False
+        host._update_cycle(host.reactor.now + 1)
+        self.assertTrue(cap.latest.has_text('ЧЕТЫРЕ'))
+        self.assertTrue(cap.latest.has_text('НЕТ РАЗРЕШЕНИЯ'))
+        self.assertEqual(shown_hitboxes(host.renderer), [r for r in before if r.action != target])
+        host.heater_bed.status['allow'] = True
+        host._update_cycle(host.reactor.now + 2)
+        self.assertEqual(shown_hitboxes(host.renderer), before)
+
     def test_fixed_readouts_show_live_suffix_without_moving_or_stealing_taps(self):
         cases = (
             ('label "CHAMBER TEMPERATURE": { printer.heater_bed.readout }', 'CHAMBER TEMPERATURE: ', ('45', '85')),

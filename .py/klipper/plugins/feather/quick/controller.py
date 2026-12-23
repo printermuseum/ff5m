@@ -43,6 +43,8 @@ def _command_text(source, template, status, **arguments):
 
 
 class QuickActionsPagesMixin:
+    _quick_menu_plan = None
+
     def _init_quick_actions(self, config):
         macro = self.printer.lookup_object("gcode_macro", None)
         self.quick_actions = load_actions(config, getattr(macro, "env", None))
@@ -214,10 +216,21 @@ class QuickActionsPagesMixin:
             # Keep the original root grid / submenu list on existing short menus.
             # Only resolve live captions and toggles for the selected page.
             wide_grid = not menu and any(e.disabled_hint for _, e in entries) and quick_ui.needs_wide_grid(entries)
-            if (wide_grid or any(e.layout or e.kind == "SEPARATOR" for _, e in entries)
-                    or len(entries) > (MAX_SHORTCUTS if menu else MAX_ACTIONS)):
-                entries, layout, page, page_count = quick_ui.select_page(
-                    entries, page, submenu=bool(menu), anchor=anchor, wide_grid=wide_grid)
+            if (wide_grid or len(entries) > (MAX_SHORTCUTS if menu else MAX_ACTIONS)
+                    or any(e.layout or e.kind == "SEPARATOR" for _, e in entries)
+                    or len(entries) >= 4 and any(
+                        e.kind != "LABEL" and (e.disabled_hint or e.label_template is not None or not e.label.isascii())
+                        for _, e in entries)):
+                # Geometry depends on the visible declarations, not the live
+                # captions. Keep one selected page, never a provider snapshot.
+                key = (tuple(i for i, _ in entries), page, anchor, bool(menu), wide_grid,
+                       quick_ui.get_font_metrics().cache_key)
+                plan = self._quick_menu_plan
+                if plan is None or plan[0] is not source or plan[1] != key:
+                    selected = quick_ui.select_page(entries, page, submenu=bool(menu),
+                                                    anchor=anchor, wide_grid=wide_grid)
+                    self._quick_menu_plan = plan = (source, key, selected)
+                entries, layout, page, page_count = plan[2]
             else:
                 page = 0
             if status is None and ((menu and menu.label_template is not None)
