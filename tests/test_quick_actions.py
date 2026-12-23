@@ -17,6 +17,33 @@ class QuickConfigurationTest(unittest.TestCase):
         self.assertEqual(entries[0].command, 'SHOW_MENU MATERIAL=PLA')
         self.assertEqual([item.kind for item in entries], ['MACRO', 'LIGHT', 'POWER'])
 
+    def test_declarative_keypad_bounds_a_stock_command_from_current_config(self):
+        from feather.quick.config import render_command
+        from feather.quick.templates import read_state
+        source = """number "SET TARGET"
+min: 0
+initial: { printer['heater_generic chamber'].target | int }
+gcode: SET_HEATER_TEMPERATURE HEATER=chamber TARGET={ [value, printer.configfile.config['gcode_macro _CLIENT_VARIABLE'].variable_cq_max|int]|min }
+end"""
+        when = ("{ 'heater_generic chamber' in printer and printer.webhooks.state == 'ready' "
+                "and printer.configfile.config['gcode_macro _CLIENT_VARIABLE'].variable_cq_max|int > 0 }")
+        field = parse_actions('LIGHT', groups=[('chamber', source, when)])[1]
+        cfg = {'variable_cq_max': '0'}
+        status = {'webhooks': {'state': 'ready'},
+                  'configfile': {'config': {'gcode_macro _CLIENT_VARIABLE': cfg}}}
+        self.assertFalse(read_state(field.condition, status))
+        status['heater_generic chamber'] = {'target': 45}
+        self.assertFalse(read_state(field.condition, status))
+        cfg['variable_cq_max'] = '50'
+        self.assertTrue(read_state(field.condition, status))
+        self.assertEqual(field.number.start(status), '45')
+        for draft, expected in (('0', 0), ('48', 48), ('70', 50)):
+            typed = field.number.spec.parse(draft)
+            self.assertEqual(render_command(field.command, field.on_template, status, value=typed),
+                             'SET_HEATER_TEMPERATURE HEATER=chamber TARGET=%d' % expected)
+        status['webhooks']['state'] = 'shutdown'
+        self.assertFalse(read_state(field.condition, status))
+
     def test_invalid_actions_are_rejected_instead_of_executed(self):
         for value in ('', 'LIGHT\nLIGHT', 'not_a_macro', ' | TEST',
                       'A|SHUTDOWN', 'A|REBOOT', 'A|G28\tX',
