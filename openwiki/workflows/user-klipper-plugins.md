@@ -144,8 +144,11 @@ package or the entire plugins root rolls back those deleted components. Existing
 components keep working.
 An ordinary Klipper `RESTART` does not scan directories or update links.
 
-For an explicit manual update while idle, use `init-main.sh reload`, then
-`restart_klipper.sh --hard`, both under `/opt/config/mod/.shell/`.
+While idle, run `APPLY_PLUGINS` in the G-code console. It invokes the normal
+`apply_klipper_patches` overlay operation and only on success hands off to
+`restart_klipper.sh --hard`. This replaces the Klipper host process without
+rebooting the printer or re-running unrelated configuration repairs. Check
+`mod_data/log/init.log` for overlay diagnostics, including skipped packages.
 
 In a stock boot (including Skip and initialization-failure fallback),
 [`S55boot`](../../.shell/S55boot) **creates or empties `plugins.cfg` before stock
