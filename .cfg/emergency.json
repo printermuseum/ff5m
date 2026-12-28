@@ -1,0 +1,14 @@
+[
+    {
+        "mode": "restore",
+        "config": "/opt/config/printer.cfg",
+        "params": "/opt/config/mod/.cfg/emergency.cfg",
+        "no_data": true
+    },
+    {
+        "mode": "restore",
+        "config": "/opt/config/printer.base.cfg",
+        "params": "/opt/config/mod/.cfg/emergency.base.cfg",
+        "data": "/opt/config/mod/.cfg/data.restore.base.cfg"
+    }
+]

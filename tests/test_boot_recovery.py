@@ -2931,27 +2931,6 @@ shift
                 mod=mod, commands=commands, root=run_root, calls=calls),
             encoding="utf-8")
 
-        zdisplay = commands / "zdisplay.sh"
-        zdisplay.write_text(
-            "#!/bin/sh\n"
-            "printf '%s\\n' \"$*\" >> \"$STOCK_TEST_CALLS\"\n"
-            "case \"$1\" in\n"
-            "  stock)\n"
-            "    if [ \"$STOCK_TEST_HANGS\" = 1 ]; then\n"
-            "      touch \"$STOCK_TEST_CONFIG_TMP\"\n"
-            "      trap '' TERM\n"
-            "      sleep 30 &\n"
-            "      echo \"$$ $!\" > \"$STOCK_TEST_PID\"\n"
-            "      : > \"$STOCK_TEST_READY\"\n"
-            "      wait\n"
-            "    fi\n"
-            "    : > \"$STOCK_TEST_READY\"\n"
-            "    exit \"$STOCK_TEST_STATUS\"\n"
-            "  ;;\n"
-            "esac\n",
-            encoding="utf-8")
-        zdisplay.chmod(0o755)
-
         s55 = self._patched_script(
             self.boot_scripts["S55boot"],
             "S55boot-hard-stock-{}".format(restore_status), {
@@ -2985,20 +2964,31 @@ shift
                 encoding="utf-8")
             command.chmod(0o755)
 
+        chroot = fake_bin / "chroot"
+        chroot.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$*\" >> \"$STOCK_TEST_CALLS\"\n"
+            "if [ \"$STOCK_TEST_HANGS\" = 1 ]; then\n"
+            "  touch \"$STOCK_TEST_CONFIG_TMP\"\n"
+            "  trap '' TERM\n"
+            "  sleep 30 &\n"
+            "  echo \"$$ $!\" > \"$STOCK_TEST_PID\"\n"
+            "  : > \"$STOCK_TEST_READY\"\n"
+            "  wait\n"
+            "fi\n"
+            ": > \"$STOCK_TEST_READY\"\n"
+            "exit \"$STOCK_TEST_STATUS\"\n",
+            encoding="utf-8")
+        chroot.chmod(0o755)
         if real_display:
+            zdisplay = commands / "zdisplay.sh"
             zdisplay.write_text((ROOT / ".shell/commands/zdisplay.sh").read_text().replace(
                 "/opt/config/mod/.shell/common.sh", str(common)), encoding="utf-8")
-            chroot = fake_bin / "chroot"
-            chroot.write_text(
-                '#!/bin/sh\n'
-                'echo restore >> "$STOCK_TEST_CALLS"\n'
-                'touch "$STOCK_TEST_READY"\n'
-                'exit "$STOCK_TEST_STATUS"\n', encoding="utf-8")
-            chroot.chmod(0o755)
+            zdisplay.chmod(0o755)
 
         for path in self.boot_paths.values():
             path.unlink(missing_ok=True)
-        self.boot_paths["SKIP_MOD_HARD_F"].touch()
+        self.boot_paths["SKIP_MOD_F" if real_display else "SKIP_MOD_HARD_F"].touch()
         (self.root / "boot-reason").write_text(
             "?? Recovery exited with an error.\n", encoding="utf-8")
         environment = dict(os.environ)
@@ -3023,7 +3013,7 @@ shift
 
         self.assertEqual(result.returncode, 0, result.stdout)
         call_log = calls.read_text(encoding="utf-8")
-        self.assertIn("stock --skip-reboot\n", call_log)
+        self.assertIn("--batch /opt/config/mod/.cfg/emergency.json", call_log)
         self.assertIn("Stock display configuration is ready",
                       skip_log.read_text(encoding="utf-8"))
         self.assertIn("Recovery exited with an error",
@@ -3036,7 +3026,7 @@ shift
             self._run_hard_stock_preparation(7)
 
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("stock --skip-reboot", calls.read_text(encoding="utf-8"))
+        self.assertIn("--batch /opt/config/mod/.cfg/emergency.json", calls.read_text(encoding="utf-8"))
         self.assertIn("Stock screen setup failed",
                       skip_log.read_text(encoding="utf-8"))
         self.assertTrue(self.boot_paths["SKIP_MOD_HARD_F"].exists())
@@ -3047,10 +3037,10 @@ shift
 
         self.assertEqual(result.returncode, 0, result.stdout)
         log = skip_log.read_text(encoding="utf-8")
-        self.assertIn("restore\n", calls.read_text(encoding="utf-8"))
+        self.assertIn("--mode restore", calls.read_text(encoding="utf-8"))
         self.assertIn("Stock screen setup failed", log)
         self.assertNotIn("Stock display configuration is ready", log)
-        self.assertTrue(self.boot_paths["SKIP_MOD_HARD_F"].exists())
+        self.assertTrue(self.boot_paths["SKIP_MOD_F"].exists())
 
     def test_killed_special_boot_handler_aborts_before_normal_initialization(self):
         scripts = self.root / "interrupted-handoff"
