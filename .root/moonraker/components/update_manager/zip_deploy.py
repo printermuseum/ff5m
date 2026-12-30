@@ -5,6 +5,10 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 from __future__ import annotations
+import asyncio
+import ctypes
+import errno
+import os
 import pathlib
 import shutil
 import zipfile
@@ -74,7 +78,7 @@ class ZipDeploy(AppDeploy):
         if (
             self.type == AppType.ZIP and
             self.virtualenv is not None and
-            self.virtualenv in self.path.parents
+            self.path in self.virtualenv.parents
         ):
             rel_path = str(self.virtualenv.relative_to(self.path))
             if rel_path not in self.persistent_files:
@@ -97,80 +101,71 @@ class ZipDeploy(AppDeploy):
             )
         return None
 
+    def _read_release_info(
+        self, path: pathlib.Path
+    ) -> Optional[Tuple[str, str, Optional[str], bool]]:
+        rinfo = path.joinpath("release_info.json")
+        if rinfo.is_file():
+            try:
+                data = jsonw.loads(rinfo.read_text())
+                owner, project, version = (
+                    data["project_owner"], data["project_name"], data["version"]
+                )
+                if not all(isinstance(value, str) and value
+                           for value in (owner, project, version)):
+                    raise ValueError("Invalid release metadata")
+                return owner, project, version, False
+            except Exception:
+                logging.exception("Failed to load release_info.json.")
+                return None
+        if self.type != AppType.WEB:
+            return None
+
+        # Legacy web packages identify themselves through their manifest.
+        fallback_defs = {"mainsail": "mainsail-crew", "fluidd": "fluidd-core"}
+        version_path = path.joinpath(".version")
+        version = version_path.read_text().strip() if version_path.is_file() else None
+        for fname in ("manifest.json", "manifest.webmanifest"):
+            manifest = path.joinpath(fname)
+            if not manifest.is_file():
+                continue
+            try:
+                project = jsonw.loads(manifest.read_text())["name"].lower()
+            except Exception:
+                self.log_exc(f"Failed to load json from {manifest}")
+                continue
+            if project in fallback_defs:
+                return fallback_defs[project], project, version, True
+        return None
+
     async def _validate_release_info(self) -> None:
         self._is_valid = False
         self._is_fallback = False
-        eventloop = self.server.get_event_loop()
         self.warnings.clear()
         path_error = self._get_path_error()
         if path_error is not None:
             self.warnings.append(path_error)
         else:
-            rinfo = self.path.joinpath("release_info.json")
-            if rinfo.is_file():
-                try:
-                    data = await eventloop.run_in_thread(rinfo.read_text)
-                    uinfo: Dict[str, str] = jsonw.loads(data)
-                    project_name = uinfo["project_name"]
-                    owner = uinfo["project_owner"]
-                    self.version = uinfo["version"]
-                except Exception:
-                    logging.exception("Failed to load release_info.json.")
-                else:
-                    self._is_valid = True
-                    detected_repo = f"{owner}/{project_name}"
-                    if self.repo.lower() != detected_repo.lower():
-                        self.anomalies.append(
-                            f"Value at option 'repo: {self.repo}' does not match "
-                            f"detected repo '{detected_repo}', falling back to "
-                            "detected version."
-                        )
-                        self.repo = detected_repo
-                        self.owner = owner
-                        self.project_name = project_name
-            elif self.type == AppType.WEB:
-                version_path = self.path.joinpath(".version")
-                if version_path.is_file():
-                    version = await eventloop.run_in_thread(version_path.read_text)
-                    self.version = version.strip()
-                self._is_valid = await self._detect_fallback()
+            eventloop = self.server.get_event_loop()
+            info = await eventloop.run_in_thread(self._read_release_info, self.path)
+            if info is not None:
+                owner, project, version, self._is_fallback = info
+                self._is_valid = True
+                if version is not None:
+                    self.version = version
+                detected_repo = f"{owner}/{project}"
+                if self.repo.lower() != detected_repo.lower():
+                    self.anomalies.append(
+                        f"Value at option 'repo: {self.repo}' does not match "
+                        f"detected repo '{detected_repo}', falling back to detected version."
+                    )
+                    self.repo = detected_repo
+                    self.owner = owner
+                    self.project_name = project
         if not self._is_valid:
             self.warnings.append("Failed to validate installation")
             if self.server.is_debug_enabled():
                 self.log_info("Debug Enabled, overriding validity checks")
-
-    async def _detect_fallback(self) -> bool:
-        # Only used by "web" app types to fallback on the previous version info
-        fallback_defs = {
-            "mainsail": "mainsail-crew",
-            "fluidd": "fluidd-core"
-        }
-        for fname in ("manifest.json", "manifest.webmanifest"):
-            manifest = self.path.joinpath(fname)
-            eventloop = self.server.get_event_loop()
-            if manifest.is_file():
-                try:
-                    mtext = await eventloop.run_in_thread(manifest.read_text)
-                    mdata: Dict[str, Any] = jsonw.loads(mtext)
-                    proj_name: str = mdata["name"].lower()
-                except Exception:
-                    self.log_exc(f"Failed to load json from {manifest}")
-                    continue
-                if proj_name in fallback_defs:
-                    owner = fallback_defs[proj_name]
-                    detected_repo = f"{owner}/{proj_name}"
-                    if detected_repo != self.repo.lower():
-                        self.anomalies.append(
-                            f"Value at option 'repo: {self.repo}' does not match "
-                            f"detected repo '{detected_repo}', falling back to "
-                            "detected version."
-                        )
-                        self.repo = detected_repo
-                        self.owner = owner
-                        self.project_name = proj_name
-                    self._is_fallback = True
-                    return True
-        return False
 
     async def initialize(self) -> Dict[str, Any]:
         storage = await super().initialize()
@@ -181,9 +176,17 @@ class ZipDeploy(AppDeploy):
         if self._path_writable and not self.path.joinpath(".writeable").is_file():
             fm.add_reserved_path(f"update_manager {self.name}", self.path)
         await self._validate_release_info()
+        if self._is_valid:
+            # An interrupted extraction or completed exchange may leave scratch data.
+            await self.server.get_event_loop().run_in_thread(
+                self._cleanup_staging, self._staging_path()
+            )
         if self.version == "?":
             self.version = storage.get("version", "?")
-        self.remote_version = storage.get('remote_version', "?")
+        # Cached release titles from older versions are not reliable version IDs.
+        self.remote_version = storage.get('remote_release_version', "?")
+        if 'remote_release_version' not in storage:
+            self.last_refresh_time = 0.
         self.rollback_version = storage.get('rollback_version', self.version)
         self.rollback_repo = storage.get(
             'rollback_repo', self.repo if self._is_valid else "?"
@@ -199,7 +202,7 @@ class ZipDeploy(AppDeploy):
         storage = super().get_persistent_data()
         storage.update({
             "version": self.version,
-            "remote_version": self.remote_version,
+            "remote_release_version": self.remote_version,
             "rollback_version": self.rollback_version,
             "rollback_repo": self.rollback_repo,
             "dl_info": list(self.dl_info),
@@ -263,7 +266,7 @@ class ZipDeploy(AppDeploy):
         assets = result.get('assets', [])
         if not assets:
             return False
-        remote_version = result.get('name') or result.get('tag_name')
+        remote_version = result.get('tag_name') or result.get('name')
         release_asset: Dict[str, Any] = assets[0]
         dl_url: str = release_asset.get('browser_download_url', "?")
         if not remote_version or remote_version == "?" or not dl_url or dl_url == "?":
@@ -302,42 +305,111 @@ class ZipDeploy(AppDeploy):
             f"{warn_str}"
         )
 
-    def _extract_release(
-        self, persist_dir: pathlib.Path, release_file: pathlib.Path
-    ) -> None:
-        # Validate the download before removing the installed application.
-        # A stale release URL can return an error page instead of a ZIP.
-        with zipfile.ZipFile(release_file) as zf:
-            if not zf.infolist():
-                raise zipfile.BadZipFile("Release archive is empty")
-            bad_file = zf.testzip()
-            if bad_file is not None:
-                raise zipfile.BadZipFile(
-                    f"Corrupt file in release archive: {bad_file}"
-                )
-        if not persist_dir.exists():
-            persist_dir.mkdir()
-        if self.path.is_dir():
-            # find and move persistent files
-            for src_path in self.path.iterdir():
-                fname = src_path.name
-                if fname in self.persistent_files:
-                    dest_path = persist_dir.joinpath(fname)
-                    dest_dir = dest_path.parent
-                    dest_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(src_path), str(dest_path))
-            shutil.rmtree(self.path)
-        self.path.mkdir()
-        with zipfile.ZipFile(release_file) as zf:
-            for zip_entry in zf.filelist:
-                dest = pathlib.Path(zf.extract(zip_entry, str(self.path)))
-                dest.chmod((zip_entry.external_attr >> 16) & 0o777)
-        # Move temporary files back into
-        for src_path in persist_dir.iterdir():
-            dest_path = self.path.joinpath(src_path.name)
-            dest_dir = dest_path.parent
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src_path), str(dest_path))
+    def _staging_path(self) -> pathlib.Path:
+        return self.path.with_name(f".{self.path.name}.moonraker-update")
+
+    @staticmethod
+    def _cleanup_staging(path: pathlib.Path) -> None:
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logging.exception("Unable to remove ZIP update staging directory %s", path)
+
+    @staticmethod
+    def _sync_directory(path: pathlib.Path) -> None:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @classmethod
+    def _sync_tree(cls, path: pathlib.Path) -> None:
+        for entry in path.iterdir():
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                cls._sync_tree(entry)
+            else:
+                with entry.open("rb") as stream:
+                    os.fsync(stream.fileno())
+        cls._sync_directory(path)
+
+    @staticmethod
+    def _exchange_directories(first: pathlib.Path, second: pathlib.Path) -> None:
+        # POSIX rename cannot replace a non-empty directory. Linux's atomic
+        # exchange keeps both names valid even if power is lost at this point.
+        try:
+            renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+        except AttributeError as exc:
+            raise OSError(errno.ENOSYS, "Atomic directory exchange unavailable") from exc
+        renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p,
+                              ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        renameat2.restype = ctypes.c_int
+        AT_FDCWD, RENAME_EXCHANGE = -100, 2
+        if renameat2(AT_FDCWD, os.fsencode(first), AT_FDCWD,
+                     os.fsencode(second), RENAME_EXCHANGE) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), str(second))
+
+    def _copy_persistent_files(self, stage: pathlib.Path) -> None:
+        for fname in self.persistent_files:
+            relative = pathlib.Path(fname)
+            if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+                raise ValueError(f"Invalid persistent path: {fname}")
+            source, dest = self.path / relative, stage / relative
+            if not source.exists() and not source.is_symlink():
+                continue
+            if (not source.parent.resolve().is_relative_to(self.path)
+                    or not dest.parent.resolve().is_relative_to(stage)):
+                raise ValueError(f"Persistent path outside installation: {fname}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.is_dir() and not dest.is_symlink():
+                shutil.rmtree(dest)
+            elif dest.exists() or dest.is_symlink():
+                dest.unlink()
+            if source.is_dir() and not source.is_symlink():
+                shutil.copytree(source, dest, symlinks=True)
+            else:
+                shutil.copy2(source, dest, follow_symlinks=False)
+
+    def _extract_release(self, release_file: pathlib.Path) -> None:
+        # Stage on the same filesystem as the live application, not in /tmp.
+        stage = self._staging_path()
+        if stage.exists():
+            shutil.rmtree(stage)
+        stage.mkdir()
+        cleanup = True
+        try:
+            with zipfile.ZipFile(release_file) as zf:
+                if not zf.infolist():
+                    raise zipfile.BadZipFile("Release archive is empty")
+                for zip_entry in zf.filelist:
+                    dest = pathlib.Path(zf.extract(zip_entry, str(stage)))
+                    dest.chmod((zip_entry.external_attr >> 16) & 0o777)
+            self._copy_persistent_files(stage)
+            if (self._read_release_info(stage) is None
+                    or (self.type == AppType.WEB and not (stage / "index.html").is_file())):
+                raise ValueError("Downloaded release failed to validate")
+            # Flush all staged data, including delayed writes, before publishing.
+            self._sync_tree(stage)
+            self._exchange_directories(stage, self.path)
+            cleanup = False
+            try:
+                self._sync_directory(self.path.parent)
+            except OSError:
+                # Restore the old directory if the exchange cannot be confirmed.
+                # If rollback itself fails, keep the old directory in staging.
+                self._exchange_directories(stage, self.path)
+                cleanup = True
+                self._sync_directory(self.path.parent)
+                raise
+            cleanup = True
+        finally:
+            if cleanup:
+                self._cleanup_staging(stage)
 
     async def update(
         self,
@@ -366,8 +438,6 @@ class ZipDeploy(AppDeploy):
             start_msg = "Updating..."
         if dl_url == "?":
             raise self.server.error(f"{self.prefix}Invalid download url")
-        current_version = self.version
-        event_loop = self.server.get_event_loop()
         self.notify_status(start_msg)
         self.notify_status("Downloading Release...")
         dep_info: Optional[Dict[str, Any]] = None
@@ -377,7 +447,6 @@ class ZipDeploy(AppDeploy):
         try:
             tempdir = pathlib.Path(td.name)
             temp_download_file = tempdir.joinpath(f"{self.name}.zip")
-            temp_persist_dir = tempdir.joinpath(self.name)
             client = self.cmd_helper.get_http_client()
             await client.download_file(
                 dl_url, content_type, temp_download_file, size,
@@ -386,11 +455,34 @@ class ZipDeploy(AppDeploy):
             self.notify_status(
                 f"Download Complete, extracting release to '{self.path}'"
             )
-            await event_loop.run_in_thread(
-                self._extract_release, temp_persist_dir, temp_download_file
-            )
+            # Once local installation starts, let it finish (including state
+            # and service restart) before releasing the full-update lock.
+            installation = asyncio.create_task(self._finish_update(
+                temp_download_file, dep_info, rollback_info is not None,
+                is_recover, force_dep_update
+            ))
+            cancelled = False
+            while True:
+                try:
+                    result = await asyncio.shield(installation)
+                    break
+                except asyncio.CancelledError:
+                    if installation.cancelled():
+                        raise
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError
+            return result
         finally:
-            await event_loop.run_in_thread(td.cleanup)
+            td.cleanup()
+
+    async def _finish_update(
+        self, release_file: pathlib.Path, dep_info: Optional[Dict[str, Any]],
+        rollback: bool, is_recover: bool, force_dep_update: bool
+    ) -> bool:
+        current_version = self.version
+        event_loop = self.server.get_event_loop()
+        await event_loop.run_in_thread(self._extract_release, release_file)
         if dep_info is not None:
             await self._update_dependencies(dep_info, force_dep_update)
         self.version = self.remote_version
@@ -399,7 +491,7 @@ class ZipDeploy(AppDeploy):
             self.owner, self.project_name = self.repo.split("/", 1)
             self.anomalies.clear()
         await self._validate_release_info()
-        if self._is_valid and rollback_info is None:
+        if self._is_valid and not rollback:
             self.rollback_version = current_version
             self.rollback_repo = self.repo
         self._log_zipapp_info()
@@ -412,7 +504,7 @@ class ZipDeploy(AppDeploy):
         if is_recover:
             msg = "Recovery Complete"
         else:
-            msg = "Update Finished..." if rollback_info is None else "Rollback Complete"
+            msg = "Update Finished..." if not rollback else "Rollback Complete"
         self.notify_status(msg, is_complete=True)
         return True
 

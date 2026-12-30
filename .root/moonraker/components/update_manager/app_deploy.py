@@ -246,7 +246,7 @@ class AppDeploy(BaseDeploy):
         machine: Machine = self.server.lookup_component("machine")
         is_full = self.cmd_helper.is_full_update()
         for svc in self.managed_services:
-            if is_full and svc != self.name:
+            if is_full and (svc != self.name or svc == "moonraker"):
                 self.notify_status(f"Service {svc} restart postponed...")
                 self.cmd_helper.add_pending_restart(svc)
                 continue

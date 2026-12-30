@@ -307,10 +307,21 @@ class UpdateManager:
                                           ) -> str:
         async with self.cmd_request_lock:
             app_name = ""
+            late_updates = [
+                name for name in dict.fromkeys(self.cmd_helper.update_last)
+                if name in self.updaters
+                and name not in ("system", "klipper", "moonraker")
+            ]
+            moonraker_ready = False
             self.cmd_helper.set_update_info('full', id(web_request))
             self.cmd_helper.notify_update_response(
                 "Preparing full software update...")
             try:
+                for app_name in late_updates:
+                    updater = self.updaters[app_name]
+                    if isinstance(updater, AppDeploy) and "klipper" in updater.managed_services:
+                        raise self.server.error("update_last clients cannot manage Klipper")
+
                 # Perform system updates
                 if 'system' in self.updaters:
                     app_name = 'system'
@@ -318,7 +329,7 @@ class UpdateManager:
 
                 # Update clients
                 for name, updater in self.updaters.items():
-                    if name in ['klipper', 'moonraker', 'system']:
+                    if name in ['klipper', 'moonraker', 'system'] or name in late_updates:
                         continue
                     app_name = name
                     await updater.update()
@@ -351,8 +362,12 @@ class UpdateManager:
                 app_name = 'moonraker'
                 moon_updater = cast(AppDeploy, self.updaters["moonraker"])
                 await moon_updater.update()
-                if self.cmd_helper.needs_service_restart(app_name):
-                    await moon_updater.restart_service()
+                moonraker_ready = True
+
+                # Update explicitly postponed clients last, in configured order.
+                for app_name in late_updates:
+                    await self.updaters[app_name].update()
+
                 self.cmd_helper.set_full_complete(True)
                 self.cmd_helper.notify_update_response(
                     "Full Update Complete", is_complete=True)
@@ -361,7 +376,14 @@ class UpdateManager:
                 self.cmd_helper.notify_update_response(
                     f"Error updating {app_name}: {e}", is_complete=True)
             finally:
-                self.cmd_helper.clear_update_info()
+                try:
+                    if (moonraker_ready and self.cmd_helper.full_complete
+                            and self.cmd_helper.needs_service_restart("moonraker")):
+                        machine: Machine = self.server.lookup_component("machine")
+                        machine.restart_moonraker_service()
+                finally:
+                    self.klippy_identified_evt = None
+                    self.cmd_helper.clear_update_info()
             return "ok"
 
     async def _handle_status_request(self,
@@ -536,6 +558,7 @@ class CommandHelper:
         self.full_update: bool = False
         self.full_complete: bool = False
         self.pending_service_restarts: Set[str] = set()
+        self.update_last: List[str] = config.getlist("update_last", [], separator=None)
 
     def get_server(self) -> Server:
         return self.server
